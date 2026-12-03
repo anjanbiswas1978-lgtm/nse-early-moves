@@ -34,6 +34,8 @@ END = tuple(int(x) for x in os.getenv("END_HHMM", "10:30").split(":"))
 REF_INDEX = "NSE_INDEX|Nifty 50"
 
 H = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json"}
+DIAG = {}        # first errors seen, reported in the Telegram status messages
+SUMMARY = ""
 
 
 def log(*a):
@@ -51,11 +53,23 @@ def get(path, params=None, tries=4):
         if r.status_code == 429:
             time.sleep(1.5 * (i + 1)); continue
         if r.status_code in (401, 403):
-            tg(f"⚠️ Upstox token rejected ({r.status_code}). It may have expired: generate a new analytics token and update the UPSTOX_TOKEN secret.")
+            status(f"⚠️ Upstox token rejected ({r.status_code}). It may have expired: generate a new analytics token and update the UPSTOX_TOKEN secret.")
             raise SystemExit(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
+        DIAG.setdefault("http", f"{r.status_code} {path[:70]} {r.text[:150]}")
         log("HTTP", r.status_code, path[:80], r.text[:120])
         time.sleep(0.5)
     return None
+
+
+def status(text):
+    """Diagnostic messages: sent to Telegram even in dry-run, so no log reading is needed."""
+    print(text, flush=True)
+    if TG_TOKEN and TG_CHAT:
+        try:
+            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          data={"chat_id": TG_CHAT, "text": text[:3900]}, timeout=20)
+        except requests.RequestException:
+            pass
 
 
 def tg(text):
@@ -119,6 +133,8 @@ def quotes(keys):
     out = {}
     for i in range(0, len(keys), 500):
         j = get("/v2/market-quote/quotes", {"instrument_key": ",".join(keys[i:i + 500])})
+        if not (j or {}).get("data") and "quotes" not in DIAG:
+            DIAG["quotes"] = str(j)[:220]
         for v in ((j or {}).get("data") or {}).values():
             out[v.get("instrument_token")] = v
         time.sleep(0.2)
@@ -135,7 +151,10 @@ def parse(candles):
 
 def intraday(key):
     j = get(f"/v3/historical-candle/intraday/{urlq(key, safe='')}/minutes/5")
-    return parse(((j or {}).get("data") or {}).get("candles"))
+    c = parse(((j or {}).get("data") or {}).get("candles"))
+    if not c and "intraday" not in DIAG:
+        DIAG["intraday"] = f"{key} -> {str(j)[:220]}"
+    return c
 
 
 def hist(key, unit, interval, frm, to):
@@ -344,7 +363,7 @@ def scan(uni, today):
     always = [k for s, k in cands if s >= 1e9]
     movers = [k for s, k in cands if s < 1e9][:TOP_N]
     picks = always + movers
-    log(f"universe {len(keys)} quoted {len(qs)} shortlist {len(picks)}")
+    global SUMMARY
     hits, got_bars = [], 0
     for k in picks:
         m = uni[k]
@@ -367,6 +386,9 @@ def scan(uni, today):
         hits.append((sc, m["sym"], fmt(m, r)))
     hits.sort(key=lambda x: -x[0])
     hits = hits[:15]
+    SUMMARY = (f"universe {len(keys)} quoted {len(qs)} shortlist {len(picks)} "
+               f"with-candles {got_bars} alerts {len(hits)}")
+    log(SUMMARY)
     if hits:
         stamp = dt.datetime.now(IST).strftime("%H:%M")
         tg(f"📡 <b>Early moves {SESSION}</b> · {stamp} IST\n\n" + "\n\n".join(h for _, _, h in hits)
@@ -381,18 +403,25 @@ def main():
     now = dt.datetime.now(IST)
     today = now.date()
     if today.weekday() >= 5:
-        log("weekend"); return
+        status("Scanner: weekend, nothing to do"); return
     start = dt.datetime.combine(today, dt.time(*START), IST)
     end = dt.datetime.combine(today, dt.time(*END), IST)
+    status(f"▶️ Scanner started: {SESSION}, {len(uni)} instruments, stop {end:%H:%M} IST, dry_run={int(DRY_RUN)}")
+    first = True
     while True:
         now = dt.datetime.now(IST)
         if now > end:
+            status(f"⏹ Stop time {end:%H:%M} IST reached")
             break
         if now < start:
             time.sleep(min(30, (start - now).total_seconds())); continue
         got = scan(uni, today)
+        if first:
+            first = False
+            status(f"First scan {now:%H:%M}: {SUMMARY}" + (f"\nDiag: {DIAG}" if DIAG else ""))
         if got == 0 and now > start + dt.timedelta(minutes=15):
-            log("no candles today: holiday or closed, exiting"); break
+            status(f"⏹ No candles today (holiday, closed, or API issue). {SUMMARY}\nDiag: {DIAG}")
+            break
         nxt = (now.minute // SCAN_EVERY_MIN + 1) * SCAN_EVERY_MIN
         wake = now.replace(minute=0, second=15, microsecond=0) + dt.timedelta(minutes=nxt)
         time.sleep(max(5, (wake - dt.datetime.now(IST)).total_seconds()))
