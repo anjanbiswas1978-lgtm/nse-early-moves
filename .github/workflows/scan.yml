@@ -1,0 +1,36 @@
+name: early-moves
+on:
+  schedule:
+    - cron: "20 3 * * 1-5"
+    - cron: "15 3 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "EQ or MCX"
+        default: "EQ"
+      dry_run:
+        description: "1 = print only, no Telegram"
+        default: "0"
+concurrency:
+  group: early-moves-${{ github.event.schedule || github.event.inputs.session }}
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run scanner
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SESSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.session || (github.event.schedule == '15 3 * * 1-5' && 'MCX' || 'EQ') }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
+          END_HHMM: "10:30"
+        run: python scanner.py
