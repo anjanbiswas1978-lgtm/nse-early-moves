@@ -11,6 +11,9 @@ on:
       dry_run:
         description: "1 = print only, no Telegram"
         default: "0"
+      end_hhmm:
+        description: "Stop time IST, HH:MM"
+        default: "10:30"
 concurrency:
   group: early-moves-${{ github.event.schedule || github.event.inputs.session }}
   cancel-in-progress: false
@@ -28,9 +31,9 @@ jobs:
       - name: Run scanner
         env:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SESSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.session || (github.event.schedule == '15 3 * * 1-5' && 'MCX' || 'EQ') }}
           DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
-          END_HHMM: "10:30"
+          END_HHMM: ${{ github.event.inputs.end_hhmm || '10:30' }}
         run: python scanner.py
