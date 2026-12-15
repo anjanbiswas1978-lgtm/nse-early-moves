@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""
+Weekly / Monthly High-Low scanner for NSE + BSE cash, F&O and MCX (Upstox).
+
+Modes
+  python hl_scanner.py levels   # builds/refreshes prev-week & prev-month H/L -> levels.json
+  python hl_scanner.py scan     # live check vs. levels every run (use every 5 min) -> Telegram
+
+Levels = high/low of the LAST COMPLETED weekly and monthly candle.
+Alert states per level (highest state wins, each state alerts once per day):
+  NEAR   : price within NEAR_PCT of the level (not yet there)
+  TOUCH  : day's high/low reached within TOUCH_PCT of the level, price not beyond it
+  BREAK  : price beyond the level
+
+Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), SL_PCT (0.60), INCLUDE_BSE (1),
+              INCLUDE_MCX (1), MCX_ROLL_DAYS (2), MAX_MINUTES (50), FORCE (1 = ignore market hours)
+"""
+import gzip
+import io
+import json
+import os
+import sys
+import time
+import datetime as dt
+from urllib.parse import quote
+
+import requests
+
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+API = "https://api.upstox.com/v2"
+INSTR_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
+TOKEN = os.environ.get("UPSTOX_TOKEN", "")
+HDR = {"Accept": "application/json", "Authorization": f"Bearer {TOKEN}"}
+
+NEAR_PCT = float(os.environ.get("NEAR_PCT", "0.30"))
+TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
+SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
+INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
+INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
+MCX_ROLL_DAYS = int(os.environ.get("MCX_ROLL_DAYS", "2"))  # switch to next contract this many days before expiry
+MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
+FORCE = os.environ.get("FORCE", "0") == "1"
+
+LEVELS_FILE = "levels.json"
+STATE_FILE = "state.json"
+RANK = {"NEAR": 1, "TOUCH": 2, "BREAK": 3}
+LEVEL_NAMES = {"pwh": "Prev Week High", "pwl": "Prev Week Low",
+               "pmh": "Prev Month High", "pml": "Prev Month Low"}
+
+
+# ----------------------------------------------------------------- helpers
+def now_ist():
+    return dt.datetime.now(IST)
+
+
+def tg(text):
+    tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not tok or not chat:
+        print(text)
+        return
+    for i in range(0, len(text), 3800):
+        chunk = text[i:i + 3800]
+        try:
+            requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                          data={"chat_id": chat, "text": chunk}, timeout=20)
+        except Exception as e:  # noqa
+            print("telegram error", e)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    with open(path, "w") as f:
+        json.dump(obj, f, separators=(",", ":"))
+
+
+def get(url, params=None, retries=4):
+    for attempt in range(retries):
+        r = requests.get(url, headers=HDR, params=params, timeout=30)
+        if r.status_code == 429:
+            time.sleep(20 * (attempt + 1))
+            continue
+        if r.status_code in (401, 403):
+            raise PermissionError(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
+        return r
+    return r
+
+
+def fmt(x):
+    return f"{x:,.2f}"
+
+
+# ----------------------------------------------------------------- universe
+def fetch_instruments(exch):
+    r = requests.get(INSTR_URL.format(exch), timeout=120)
+    r.raise_for_status()
+    return json.loads(gzip.GzipFile(fileobj=io.BytesIO(r.content)).read())
+
+
+def build_universe():
+    """Return ordered dict: instrument_key -> {sym, seg, fno}. F&O first, then NSE cash, then BSE-only."""
+    nse = fetch_instruments("NSE")
+    eq = {r["trading_symbol"]: r["instrument_key"] for r in nse
+          if r.get("segment") == "NSE_EQ" and r.get("instrument_type") == "EQ"}
+    idx = {r["instrument_key"]: r for r in nse if r.get("segment") == "NSE_INDEX"}
+    idx_by_name = {}
+    for r in idx.values():
+        idx_by_name[(r.get("name") or "").upper().replace(" ", "")] = r["instrument_key"]
+        idx_by_name[(r.get("trading_symbol") or "").upper().replace(" ", "")] = r["instrument_key"]
+
+    fno_keys = set()
+    for r in nse:
+        if r.get("segment") == "NSE_FO" and r.get("instrument_type") == "FUT":
+            uk = r.get("underlying_key")
+            if not uk:
+                s = (r.get("underlying_symbol") or "").upper()
+                uk = eq.get(s) or idx_by_name.get(s.replace(" ", ""))
+            if uk:
+                fno_keys.add(uk)
+
+    uni = {}
+    # 1) F&O underlyings (stocks + indices)
+    for k in fno_keys:
+        if k in idx:
+            uni[k] = {"sym": idx[k].get("trading_symbol") or idx[k].get("name"), "seg": "INDEX", "fno": True}
+    for s, k in eq.items():
+        if k in fno_keys:
+            uni[k] = {"sym": s, "seg": "NSE", "fno": True}
+    # 2) NSE cash
+    for s, k in eq.items():
+        uni.setdefault(k, {"sym": s, "seg": "NSE", "fno": False})
+    # 3) MCX: nearest-expiry future per commodity (no spot on MCX, so the contract itself is scanned)
+    if INCLUDE_MCX:
+        mcx = fetch_instruments("MCX")
+        today_ms = (now_ist() + dt.timedelta(days=MCX_ROLL_DAYS)).timestamp() * 1000
+        best = {}
+        for r in mcx:
+            if r.get("segment") == "MCX_FO" and r.get("instrument_type") == "FUT":
+                u, exp = r.get("underlying_symbol") or r.get("name"), r.get("expiry")
+                if not u or not exp or exp < today_ms:
+                    continue
+                if u not in best or exp < best[u][0]:
+                    best[u] = (exp, r)
+        for u, (_, r) in best.items():
+            uni[r["instrument_key"]] = {"sym": r["trading_symbol"], "seg": "MCX", "fno": False}
+    # 4) BSE-only cash (BSE copies of NSE stocks share the same levels, so skipped)
+    if INCLUDE_BSE:
+        bse = fetch_instruments("BSE")
+        for r in bse:
+            if r.get("segment") == "BSE_EQ":
+                s = r.get("trading_symbol")
+                if s and s not in eq:
+                    uni.setdefault(r["instrument_key"], {"sym": s, "seg": "BSE", "fno": False})
+    return uni
+
+
+# ----------------------------------------------------------------- levels
+def compute_levels(key):
+    today = now_ist().date()
+    frm = today - dt.timedelta(days=75)
+    url = f"{API}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}"
+    r = get(url)
+    if r.status_code != 200:
+        return None
+    candles = (r.json().get("data") or {}).get("candles") or []
+    cur_wk = today.isocalendar()[:2]
+    cur_mo = (today.year, today.month)
+    wk, mo = {}, {}
+    for c in candles:
+        d = dt.date.fromisoformat(c[0][:10])
+        h, l = float(c[2]), float(c[3])
+        for bucket, k in ((wk, d.isocalendar()[:2]), (mo, (d.year, d.month))):
+            if k in bucket:
+                bucket[k] = (max(bucket[k][0], h), min(bucket[k][1], l))
+            else:
+                bucket[k] = (h, l)
+    pw = [k for k in wk if k < cur_wk]
+    pm = [k for k in mo if k < cur_mo]
+    if not pw or not pm:
+        return None
+    w, m = wk[max(pw)], mo[max(pm)]
+    return {"pwh": w[0], "pwl": w[1], "pmh": m[0], "pml": m[1],
+            "wk": f"{cur_wk[0]}-{cur_wk[1]}", "mo": f"{cur_mo[0]}-{cur_mo[1]}"}
+
+
+def levels_mode():
+    start = time.time()
+    today = now_ist().date()
+    cur_wk = "%d-%d" % today.isocalendar()[:2]
+    cur_mo = f"{today.year}-{today.month}"
+    uni = build_universe()
+    store = load_json(LEVELS_FILE, {"items": {}})
+    items = store["items"]
+    # drop instruments no longer in the universe
+    for k in list(items):
+        if k not in uni:
+            del items[k]
+    todo = [k for k in uni if not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
+    print(f"universe={len(uni)} to_refresh={len(todo)}")
+    done = 0
+    try:
+        for k in todo:
+            if (time.time() - start) / 60 > MAX_MINUTES:
+                break
+            lv = compute_levels(k)
+            if lv:
+                lv.update(uni[k])
+                items[k] = lv
+            elif k in items:
+                items[k].update(uni[k])
+            done += 1
+            time.sleep(0.95)  # stays under Upstox 2000 requests / 30 min
+            if done % 100 == 0:
+                save_json(LEVELS_FILE, store)
+    except PermissionError as e:
+        tg(f"⚠️ HL scanner levels job: {e}")
+        raise
+    store["updated"] = now_ist().isoformat()
+    save_json(LEVELS_FILE, store)
+    fresh = sum(1 for v in items.values() if v.get("wk") == cur_wk and v.get("mo") == cur_mo)
+    tg(f"📚 HL levels refreshed: {fresh}/{len(uni)} instruments ready "
+       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}).")
+
+
+# ----------------------------------------------------------------- scan
+def classify(ltp, hi, lo, level, side):
+    """side 'H' = resistance (prev high), 'L' = support (prev low)."""
+    if side == "H":
+        if ltp > level:
+            return "BREAK"
+        if hi >= level * (1 - TOUCH_PCT / 100):
+            return "TOUCH"
+        if ltp >= level * (1 - NEAR_PCT / 100):
+            return "NEAR"
+    else:
+        if ltp < level:
+            return "BREAK"
+        if lo <= level * (1 + TOUCH_PCT / 100):
+            return "TOUCH"
+        if ltp <= level * (1 + NEAR_PCT / 100):
+            return "NEAR"
+    return None
+
+
+def fetch_quotes(keys):
+    out = {}
+    for i in range(0, len(keys), 100):
+        batch = keys[i:i + 100]
+        r = get(f"{API}/market-quote/quotes", params={"instrument_key": ",".join(batch)})
+        if r.status_code != 200:
+            print("quote error", r.status_code, r.text[:150])
+            continue
+        for q in (r.json().get("data") or {}).values():
+            tokn = q.get("instrument_token")
+            if tokn:
+                out[tokn] = q
+        time.sleep(0.2)
+    return out
+
+
+def scan_mode():
+    n = now_ist()
+    if not FORCE and n.weekday() > 4:
+        print("weekend")
+        return
+    equity_open = dt.time(9, 15) <= n.time() <= dt.time(15, 35)
+    mcx_open = dt.time(9, 0) <= n.time() <= dt.time(23, 35)
+    if not FORCE and not (equity_open or mcx_open):
+        print("outside market hours")
+        return
+    store = load_json(LEVELS_FILE, {"items": {}})
+    today = n.date()
+    cur_wk = "%d-%d" % today.isocalendar()[:2]
+    cur_mo = f"{today.year}-{today.month}"
+    items = {}
+    for k, v in store["items"].items():
+        if v.get("wk") != cur_wk or v.get("mo") != cur_mo:
+            continue
+        is_mcx = v.get("seg") == "MCX"
+        if FORCE or (mcx_open if is_mcx else equity_open):
+            items[k] = v
+    if not items:
+        print("no fresh levels; run levels mode first")
+        return
+
+    state = load_json(STATE_FILE, {})
+    if state.get("date") != str(today):
+        state = {"date": str(today), "sent": {}}
+    sent = state["sent"]
+
+    try:
+        quotes = fetch_quotes(list(items))
+    except PermissionError as e:
+        tg(f"⚠️ HL scanner: {e}")
+        raise
+
+    alerts = []
+    for k, lv in items.items():
+        q = quotes.get(k)
+        if not q:
+            continue
+        ltp = q.get("last_price")
+        ohlc = q.get("ohlc") or {}
+        hi, lo = ohlc.get("high") or ltp, ohlc.get("low") or ltp
+        if not ltp:
+            continue
+        hits = []
+        for name in ("pwh", "pwl", "pmh", "pml"):
+            side = "H" if name.endswith("h") else "L"
+            st = classify(ltp, hi, lo, lv[name], side)
+            if not st:
+                continue
+            sk = f"{k}|{name}"
+            if RANK[st] <= sent.get(sk, 0):
+                continue
+            sent[sk] = RANK[st]
+            hits.append((name, side, st))
+        if hits:
+            alerts.append((k, lv, ltp, hits))
+
+    if not alerts:
+        print("no new alerts")
+        save_json(STATE_FILE, state)
+        return
+
+    alerts.sort(key=lambda a: -max(RANK[h[2]] for h in a[3]))
+    lines = [f"📊 Week/Month H-L scan  {n:%d-%b %H:%M} IST"]
+    for k, lv, ltp, hits in alerts:
+        tag = ("F&O·" if lv.get("fno") else "") + lv.get("seg", "")
+        lines.append(f"\n{lv['sym']} [{tag}]  ₹{fmt(ltp)}")
+        for name, side, st in hits:
+            lvl = lv[name]
+            icon = {"BREAK": "🟢⬆️" if side == "H" else "🔴⬇️", "TOUCH": "🎯", "NEAR": "👀"}[st]
+            lines.append(f" {icon} {st} {LEVEL_NAMES[name]} {fmt(lvl)} ({(ltp / lvl - 1) * 100:+.2f}%)")
+            if st == "BREAK":
+                if side == "H":
+                    sl = lvl * (1 - SL_PCT / 100)
+                    risk = ltp - sl
+                    t1, t2 = ltp + risk, ltp + 2 * risk
+                else:
+                    sl = lvl * (1 + SL_PCT / 100)
+                    risk = sl - ltp
+                    t1, t2 = ltp - risk, ltp - 2 * risk
+                if risk > 0:
+                    lines.append(f"    SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
+    tg("\n".join(lines))
+    save_json(STATE_FILE, state)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "scan"
+    if mode == "levels":
+        levels_mode()
+    else:
+        scan_mode()
