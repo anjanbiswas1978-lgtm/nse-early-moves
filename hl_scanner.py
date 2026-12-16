@@ -11,10 +11,12 @@ Alert states per level (highest state wins, each state alerts once per day):
   NEAR   : price within NEAR_PCT of the level (not yet there)
   TOUCH  : day's high/low reached within TOUCH_PCT of the level, price not beyond it
   BREAK  : price beyond the level
+  REJECTION: a completed RJ_TF-minute candle reaches the level (or pokes past it), closes back on the
+             original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
 Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), SL_PCT (0.60), INCLUDE_BSE (1),
-              INCLUDE_MCX (1), MCX_ROLL_DAYS (2), MAX_MINUTES (50), FORCE (1 = ignore market hours)
+              INCLUDE_MCX (1), MCX_ROLL_DAYS (2), RJ_ENABLE (1), RJ_TF (15), RJ_WICK (0.5), RJ_SL_BUF (0.10), MAX_MINUTES (50), FORCE (1 = ignore market hours)
 """
 import gzip
 import io
@@ -39,6 +41,10 @@ SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
 MCX_ROLL_DAYS = int(os.environ.get("MCX_ROLL_DAYS", "2"))  # switch to next contract this many days before expiry
+RJ_ENABLE = os.environ.get("RJ_ENABLE", "1") == "1"      # rejection-candle alerts
+RJ_TF = int(os.environ.get("RJ_TF", "15"))                  # rejection candle timeframe, minutes
+RJ_WICK = float(os.environ.get("RJ_WICK", "0.5"))           # min wick as share of candle range
+RJ_SL_BUF = float(os.environ.get("RJ_SL_BUF", "0.10"))      # SL buffer beyond the rejection candle, %
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
 FORCE = os.environ.get("FORCE", "0") == "1"
 
@@ -265,6 +271,47 @@ def fetch_quotes(keys):
     return out
 
 
+def intraday_candles(key, tf, offset_min, now):
+    """Today's completed tf-minute candles, built from 1-minute data. Returns [(idx, start_min, [o,h,l,c])]."""
+    r = get(f"{API}/historical-candle/intraday/{quote(key, safe='')}/1minute")
+    if r.status_code != 200:
+        return []
+    raw = (r.json().get("data") or {}).get("candles") or []
+    buckets = {}
+    for c in reversed(raw):  # API returns newest first
+        t = dt.datetime.fromisoformat(c[0])
+        m = t.hour * 60 + t.minute
+        if m < offset_min:
+            continue
+        idx = (m - offset_min) // tf
+        o, h, l, cl = (float(x) for x in c[1:5])
+        b = buckets.get(idx)
+        if b is None:
+            buckets[idx] = [o, h, l, cl]
+        else:
+            b[1], b[2], b[3] = max(b[1], h), min(b[2], l), cl
+    nowm = now.hour * 60 + now.minute
+    return [(i, offset_min + i * tf, b) for i, b in sorted(buckets.items())
+            if nowm >= offset_min + (i + 1) * tf]
+
+
+def is_rejection(b, level, side):
+    """Candle reached the level (or poked beyond it), closed back on the right side, with a long wick."""
+    o, h, l, c = b
+    rng = h - l
+    if rng <= 0:
+        return None
+    if side == "H":
+        wick = (h - max(o, c)) / rng
+        if h >= level * (1 - TOUCH_PCT / 100) and c < level and wick >= RJ_WICK:
+            return wick
+    else:
+        wick = (min(o, c) - l) / rng
+        if l <= level * (1 + TOUCH_PCT / 100) and c > level and wick >= RJ_WICK:
+            return wick
+    return None
+
+
 def scan_mode():
     n = now_ist()
     if not FORCE and n.weekday() > 4:
@@ -322,17 +369,36 @@ def scan_mode():
                 continue
             sent[sk] = RANK[st]
             hits.append((name, side, st))
-        if hits:
-            alerts.append((k, lv, ltp, hits))
+        rj = []
+        if RJ_ENABLE:
+            cands = []
+            for name in ("pwh", "pwl", "pmh", "pml"):
+                side = "H" if name.endswith("h") else "L"
+                if (side == "H" and hi >= lv[name] * (1 - TOUCH_PCT / 100)) or \
+                   (side == "L" and lo <= lv[name] * (1 + TOUCH_PCT / 100)):
+                    cands.append((name, side))
+            if cands:
+                offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
+                candles = intraday_candles(k, RJ_TF, offset, n)
+                time.sleep(0.3)
+                for idx, start, b in candles[-3:]:
+                    for name, side in cands:
+                        wick = is_rejection(b, lv[name], side)
+                        sk = f"{k}|{name}|RJ"
+                        if wick is not None and idx > sent.get(sk, -1):
+                            sent[sk] = idx
+                            rj.append((name, side, start, b, wick))
+        if hits or rj:
+            alerts.append((k, lv, ltp, hits, rj))
 
     if not alerts:
         print("no new alerts")
         save_json(STATE_FILE, state)
         return
 
-    alerts.sort(key=lambda a: -max(RANK[h[2]] for h in a[3]))
+    alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
     lines = [f"📊 Week/Month H-L scan  {n:%d-%b %H:%M} IST"]
-    for k, lv, ltp, hits in alerts:
+    for k, lv, ltp, hits, rj in alerts:
         tag = ("F&O·" if lv.get("fno") else "") + lv.get("seg", "")
         lines.append(f"\n{lv['sym']} [{tag}]  ₹{fmt(ltp)}")
         for name, side, st in hits:
@@ -350,6 +416,23 @@ def scan_mode():
                     t1, t2 = ltp - risk, ltp - 2 * risk
                 if risk > 0:
                     lines.append(f"    SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
+        for name, side, start, b, wick in rj:
+            lvl = lv[name]
+            o_, h_, l_, c_ = b
+            if side == "H":
+                sl = h_ * (1 + RJ_SL_BUF / 100)
+                risk = sl - c_
+                t1, t2 = c_ - risk, c_ - 2 * risk
+                label, icon = "bearish (short / exit-long)", "🔻"
+            else:
+                sl = l_ * (1 - RJ_SL_BUF / 100)
+                risk = c_ - sl
+                t1, t2 = c_ + risk, c_ + 2 * risk
+                label, icon = "bullish (long / exit-short)", "🔺"
+            lines.append(f" {icon} REJECTION {RJ_TF}m {start // 60:02d}:{start % 60:02d} at {LEVEL_NAMES[name]} "
+                         f"{fmt(lvl)} - {label}, wick {wick * 100:.0f}%")
+            if risk > 0:
+                lines.append(f"    Entry {fmt(c_)} | SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
     tg("\n".join(lines))
     save_json(STATE_FILE, state)
 
