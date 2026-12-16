@@ -45,6 +45,8 @@ RJ_ENABLE = os.environ.get("RJ_ENABLE", "1") == "1"      # rejection-candle aler
 RJ_TF = int(os.environ.get("RJ_TF", "15"))                  # rejection candle timeframe, minutes
 RJ_WICK = float(os.environ.get("RJ_WICK", "0.5"))           # min wick as share of candle range
 RJ_SL_BUF = float(os.environ.get("RJ_SL_BUF", "0.10"))      # SL buffer beyond the rejection candle, %
+RJ_POKE_PCT = float(os.environ.get("RJ_POKE_PCT", "1.0"))   # ignore levels the day's high/low pushed beyond by more than this %
+SCAN_BUDGET_SEC = float(os.environ.get("SCAN_BUDGET_SEC", "150"))  # max time spent on rejection checks per run
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
 FORCE = os.environ.get("FORCE", "0") == "1"
 
@@ -93,7 +95,7 @@ def get(url, params=None, retries=4):
     for attempt in range(retries):
         r = requests.get(url, headers=HDR, params=params, timeout=30)
         if r.status_code == 429:
-            time.sleep(20 * (attempt + 1))
+            time.sleep(8 * (attempt + 1))
             continue
         if r.status_code in (401, 403):
             raise PermissionError(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
@@ -319,6 +321,8 @@ MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
 def scan_mode():
     n = now_ist()
+    if MANUAL:
+        tg("HL scan manual run started - Telegram connection OK.")
     if not FORCE and n.weekday() > 4:
         print("weekend")
         if MANUAL:
@@ -359,7 +363,8 @@ def scan_mode():
         tg(f"⚠️ HL scanner: {e}")
         raise
 
-    alerts = []
+    alerts = {}
+    pending = []
     for k, lv in items.items():
         q = quotes.get(k)
         if not q:
@@ -380,33 +385,52 @@ def scan_mode():
                 continue
             sent[sk] = RANK[st]
             hits.append((name, side, st))
-        rj = []
+        if hits:
+            alerts[k] = [lv, ltp, hits, []]
         if RJ_ENABLE:
-            cands = []
+            cands, prox = [], 9.9
             for name in ("pwh", "pwl", "pmh", "pml"):
-                side = "H" if name.endswith("h") else "L"
-                if (side == "H" and hi >= lv[name] * (1 - TOUCH_PCT / 100)) or \
-                   (side == "L" and lo <= lv[name] * (1 + TOUCH_PCT / 100)):
-                    cands.append((name, side))
+                lvl = lv[name]
+                if name.endswith("h"):
+                    if lvl * (1 - TOUCH_PCT / 100) <= hi <= lvl * (1 + RJ_POKE_PCT / 100):
+                        cands.append((name, "H"))
+                        prox = min(prox, abs(hi / lvl - 1))
+                else:
+                    if lvl * (1 - RJ_POKE_PCT / 100) <= lo <= lvl * (1 + TOUCH_PCT / 100):
+                        cands.append((name, "L"))
+                        prox = min(prox, abs(lo / lvl - 1))
             if cands:
-                offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
-                candles = intraday_candles(k, RJ_TF, offset, n)
-                time.sleep(0.3)
-                for idx, start, b in candles[-3:]:
-                    for name, side in cands:
-                        wick = is_rejection(b, lv[name], side)
-                        sk = f"{k}|{name}|RJ"
-                        if wick is not None and idx > sent.get(sk, -1):
-                            sent[sk] = idx
-                            rj.append((name, side, start, b, wick))
-        if hits or rj:
-            alerts.append((k, lv, ltp, hits, rj))
+                pending.append((prox, k, lv, ltp, cands))
+
+    # rejection checks: closest-to-level first, within a fixed time budget
+    pending.sort(key=lambda x: x[0])
+    t0, checked = time.time(), 0
+    for prox, k, lv, ltp, cands in pending:
+        if time.time() - t0 > SCAN_BUDGET_SEC:
+            print(f"rejection budget reached after {checked} of {len(pending)} checks")
+            break
+        offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
+        candles = intraday_candles(k, RJ_TF, offset, n)
+        checked += 1
+        time.sleep(0.15)
+        rj = []
+        for idx, start, b in candles[-3:]:
+            for name, side in cands:
+                wick = is_rejection(b, lv[name], side)
+                sk = f"{k}|{name}|RJ"
+                if wick is not None and idx > sent.get(sk, -1):
+                    sent[sk] = idx
+                    rj.append((name, side, start, b, wick))
+        if rj:
+            alerts.setdefault(k, [lv, ltp, [], []])[3].extend(rj)
+    print(f"quotes={len(quotes)}/{len(items)} rejection_checks={checked}/{len(pending)} alerts={len(alerts)}")
+    alerts = [(k, v[0], v[1], v[2], v[3]) for k, v in alerts.items()]
 
     if not alerts:
         print("no new alerts")
         save_json(STATE_FILE, state)
         if MANUAL:
-            tg(f"HL scan manual run OK - checked {len(quotes)} of {len(items)} instruments, no new alerts.")
+            tg(f"HL scan manual run OK - checked {len(quotes)} of {len(items)} instruments, {checked} rejection checks, no new alerts.")
         return
 
     alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
