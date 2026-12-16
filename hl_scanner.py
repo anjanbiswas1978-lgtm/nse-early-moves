@@ -63,13 +63,15 @@ def now_ist():
 def tg(text):
     tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not tok or not chat:
+        print("telegram secrets missing (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)")
         print(text)
         return
     for i in range(0, len(text), 3800):
         chunk = text[i:i + 3800]
         try:
-            requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                          data={"chat_id": chat, "text": chunk}, timeout=20)
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                              data={"chat_id": chat, "text": chunk}, timeout=20)
+            print("telegram", r.status_code, r.text[:200])
         except Exception as e:  # noqa
             print("telegram error", e)
 
@@ -312,15 +314,22 @@ def is_rejection(b, level, side):
     return None
 
 
+MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
+
 def scan_mode():
     n = now_ist()
     if not FORCE and n.weekday() > 4:
         print("weekend")
+        if MANUAL:
+            tg("HL scan manual run OK - weekend, markets closed.")
         return
     equity_open = dt.time(9, 15) <= n.time() <= dt.time(15, 35)
     mcx_open = dt.time(9, 0) <= n.time() <= dt.time(23, 35)
     if not FORCE and not (equity_open or mcx_open):
         print("outside market hours")
+        if MANUAL:
+            tg("HL scan manual run OK - outside market hours.")
         return
     store = load_json(LEVELS_FILE, {"items": {}})
     today = n.date()
@@ -335,6 +344,8 @@ def scan_mode():
             items[k] = v
     if not items:
         print("no fresh levels; run levels mode first")
+        if MANUAL:
+            tg("HL scan manual run: no levels ready for the open segments. Run HL levels first.")
         return
 
     state = load_json(STATE_FILE, {})
@@ -394,6 +405,8 @@ def scan_mode():
     if not alerts:
         print("no new alerts")
         save_json(STATE_FILE, state)
+        if MANUAL:
+            tg(f"HL scan manual run OK - checked {len(quotes)} of {len(items)} instruments, no new alerts.")
         return
 
     alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
