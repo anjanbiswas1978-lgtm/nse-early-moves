@@ -1,0 +1,58 @@
+name: HL live
+on:
+  schedule:
+    - cron: "20 3 * * 1-5"    # 08:50 IST -> runs till 14:00
+    - cron: "20 8 * * 1-5"    # 13:50 IST -> runs till 19:00
+    - cron: "20 13 * * 1-5"   # 18:50 IST -> runs till 23:30
+  workflow_dispatch:
+    inputs:
+      end_ist:
+        description: "End time IST (HH:MM)"
+        default: "14:00"
+
+concurrency:
+  group: hl-live
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Pick session end time
+        run: |
+          if [ -n "${{ github.event.inputs.end_ist }}" ]; then E="${{ github.event.inputs.end_ist }}";
+          elif [ "${{ github.event.schedule }}" = "20 3 * * 1-5" ]; then E="14:00";
+          elif [ "${{ github.event.schedule }}" = "20 8 * * 1-5" ]; then E="19:00";
+          else E="23:30"; fi
+          echo "END_IST=$E" >> $GITHUB_ENV
+          if [ "${{ github.event.schedule }}" = "20 3 * * 1-5" ] || [ -n "${{ github.event.inputs.end_ist }}" ]; then echo "REFRESH_LEVELS=1" >> $GITHUB_ENV; fi
+      - name: Telegram heartbeat
+        run: |
+          curl -s -o /dev/null -w "telegram http %{http_code}\n" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TELEGRAM_CHAT_ID}" -d text="HL live started, scanning till ${END_IST} IST"
+      - name: Scan loop
+        run: python hl_loop.py
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "HL-bot"
+          git config user.email "hl-bot@users.noreply.github.com"
+          git add state.json levels.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "state [skip ci]"
+            git pull --rebase --autostash && git push
+          fi
