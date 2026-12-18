@@ -1,0 +1,311 @@
+"""Current WEEK / MONTH high-low scanner -> Telegram, with trade plans.
+Levels = high/low of the CURRENT week / month so far, EXCLUDING today, so today's price can
+touch, reject from, or break them. Previous week/month levels are used only as "next level" info.
+Universe (priority order): F&O underlyings, MCX, NSE/BSE cash (price >= MIN_PRICE), Delta + CoinDCX.
+
+Alert kinds (ATR = 14-day average true range from daily candles):
+  NEAR       price within NEAR_PCT (min 0.15 ATR) of the level
+  TOUCH      today's high/low reached the level (or pierced it < 0.1 ATR)
+  REJECTION  today's candle touched the level, closed back inside, long wick (>=50% of range),
+             range >= 0.5 ATR, pullback from the extreme >= 0.3 ATR
+  BREAKOUT / BREAKDOWN  price beyond the level by >= 0.1 ATR
+Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural level is shown.
+  Breakout: SL = level -/+ 0.25 ATR (at least 0.5 ATR, at most 1.5 ATR from entry);
+            if price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
+  Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
+import os, json, gzip, time, datetime as dt, requests
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+IST, UTC = ZoneInfo("Asia/Kolkata"), dt.timezone.utc
+UP = "https://api.upstox.com/v2"
+INST = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
+DELTA = os.getenv("DELTA_BASE", "https://api.india.delta.exchange")
+CDCX_PUB, CDCX_API = "https://public.coindcx.com", "https://api.coindcx.com"
+STATE = "state_cur.json"
+NEAR = float(os.getenv("NEAR_PCT", "0.3")) / 100
+TOUCH_TOL = 0.0005
+MIN_PRICE = float(os.getenv("MIN_PRICE", "20"))
+BUILD_SECONDS = int(os.getenv("BUILD_SECONDS", "200"))   # level-building time per run
+CALL_GAP = float(os.getenv("CALL_GAP", "0.9"))           # s between Upstox history calls (rate limit)
+DELTA_TOP = int(os.getenv("DELTA_TOP", "44"))
+COINDCX_TOP = int(os.getenv("COINDCX_TOP", "60"))
+CASH = os.getenv("CASH", "1") == "1"
+CRYPTO = os.getenv("CRYPTO", "1") == "1"
+DRY = os.getenv("DRY_RUN") == "1"
+HIST_DAYS = 80
+RANK = {"NEAR": 1, "TOUCH": 2, "REJECTION": 3, "BREAKOUT": 3, "BREAKDOWN": 3}
+NAMES = {"WH": "Week High", "WL": "Week Low", "MH": "Month High", "ML": "Month Low",
+         "PWH": "Prev Wk High", "PWL": "Prev Wk Low", "PMH": "Prev Mo High", "PML": "Prev Mo Low"}
+ICON = {"BREAKOUT": "🚨", "BREAKDOWN": "🚨", "REJECTION": "↩️", "TOUCH": "🎯", "NEAR": "👀"}
+
+def fmt(x): return f"{x:,.6g}"
+
+# ---------------- generic logic ----------------
+def analyze(rows, today):
+    """rows: [(date, open, high, low, close)]. Returns {"lv": levels, "atr": ATR14} from completed days."""
+    rows = sorted(r for r in rows if r[0] < today)
+    monday = today - dt.timedelta(days=today.weekday())
+    first = today.replace(day=1)
+    pm_start = (first - dt.timedelta(days=1)).replace(day=1)
+    pw_start = monday - dt.timedelta(days=7)
+    sel = {"W": [r for r in rows if r[0] >= monday], "M": [r for r in rows if r[0] >= first],
+           "PW": [r for r in rows if pw_start <= r[0] < monday], "PM": [r for r in rows if pm_start <= r[0] < first]}
+    lv = {}
+    for tag, rs in sel.items():
+        if rs: lv[tag + "H"], lv[tag + "L"] = max(r[2] for r in rs), min(r[3] for r in rs)
+    tr = [max(r[2] - r[3], abs(r[2] - p[4]), abs(r[3] - p[4])) for p, r in zip(rows, rows[1:])][-14:]
+    return {"lv": lv, "atr": sum(tr) / len(tr) if tr else 0}
+
+def classify(side, lvl, o, last, hi, lo, atr):
+    rng = hi - lo
+    near = max(lvl * NEAR, 0.15 * atr)
+    if side == "H":
+        if last >= lvl + 0.1 * atr: return "BREAKOUT"
+        if (hi >= lvl * (1 - TOUCH_TOL) and last < lvl and rng >= 0.5 * atr
+                and hi - last >= 0.3 * atr and hi - max(o, last) >= 0.5 * rng): return "REJECTION"
+        if hi >= lvl * (1 - TOUCH_TOL): return "TOUCH"
+        if last >= lvl - near: return "NEAR"
+    else:
+        if last <= lvl - 0.1 * atr: return "BREAKDOWN"
+        if (lo <= lvl * (1 + TOUCH_TOL) and last > lvl and rng >= 0.5 * atr
+                and last - lo >= 0.3 * atr and min(o, last) - lo >= 0.5 * rng): return "REJECTION"
+        if lo <= lvl * (1 + TOUCH_TOL): return "TOUCH"
+        if last <= lvl + near: return "NEAR"
+
+def mk(entry, sl, d):
+    r = abs(entry - sl)
+    return entry, sl, entry + d * r, entry + d * 2 * r
+
+def breakout_plan(side, lvl, last, atr):
+    d = 1 if side == "H" else -1
+    if abs(last - lvl) > atr:                       # extended: don't chase, plan a retest of the level
+        return mk(lvl, lvl - d * 0.5 * atr, d), "extended - wait retest"
+    sl = lvl - d * 0.25 * atr
+    sl = min(sl, last - 0.5 * atr) if d == 1 else max(sl, last + 0.5 * atr)
+    sl = max(sl, last - 1.5 * atr) if d == 1 else min(sl, last + 1.5 * atr)
+    return mk(last, sl, d), ""
+
+def reject_plan(side, lvl, entry, hi, lo, atr):
+    if side == "H":                                  # short from resistance
+        sl = max(max(hi, lvl) + 0.1 * atr, entry + 0.5 * atr); d = -1
+    else:                                            # long from support
+        sl = min(min(lo, lvl) - 0.1 * atr, entry - 0.5 * atr); d = 1
+    p = mk(entry, sl, d)
+    return p, ("wide SL - size down" if abs(entry - sl) > 1.5 * atr else "")
+
+def next_level(lv, entry, d, atr):
+    c = [(NAMES[k], v) for k, v in lv.items() if d * (v - entry) > 0.25 * atr]
+    return min(c, key=lambda x: abs(x[1] - entry)) if c else None
+
+def plan_line(arrow, word, trig, plan, tag, lv, atr):
+    entry, sl, t1, t2 = plan
+    d = 1 if t1 > entry else -1
+    nx = next_level(lv, entry, d, atr)
+    s = f"   {arrow} {word} {fmt(trig)} | SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}"
+    if nx: s += f" | next {nx[0]} {fmt(nx[1])}"
+    return s + (f" [{tag}]" if tag else "")
+
+def render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur):
+    side = nm[1]
+    out = [f" {ICON[kind]} {kind} {NAMES[nm]} (so far) {fmt(lvl)} ({(last / lvl - 1) * 100:+.2f}%)"]
+    if kind in ("BREAKOUT", "BREAKDOWN"):
+        p, tag = breakout_plan(side, lvl, last, atr)
+        out.append(plan_line("▲" if side == "H" else "▼", "Long @" if side == "H" else "Short @", p[0], p, tag, lv, atr))
+    elif kind == "REJECTION":
+        p, tag = reject_plan(side, lvl, last, hi, lo, atr)
+        out.append(plan_line("▼" if side == "H" else "▲", "Short @" if side == "H" else "Long @", p[0], p, tag, lv, atr))
+    else:                                            # NEAR / TOUCH: conditional triggers both ways
+        d = 1 if side == "H" else -1
+        trig = lvl + d * 0.1 * atr
+        bp, btag = breakout_plan(side, lvl, trig, atr)
+        out.append(plan_line("▲" if side == "H" else "▼", "If > " if side == "H" else "If < ", trig, bp, btag, lv, atr))
+        rp, rtag = reject_plan(side, lvl, lvl, hi, lo, atr)
+        out.append(plan_line("▼" if side == "H" else "▲", "If rejects @", lvl, rp, rtag, lv, atr))
+    return "\n".join(out)
+
+def should_send(sent, sig, kind):
+    done = sent.get(sig, [])
+    if not isinstance(done, list): done = []
+    if kind in done: return False
+    return RANK[kind] >= max((RANK[k] for k in done), default=0)
+
+def evaluate(label, cur, o, last, hi, lo, info, sent, lines):
+    lv, atr = info.get("lv", {}), info.get("atr", 0)
+    if not lv or atr <= 0: return
+    out, merged = [], {}
+    for nm in ("WH", "WL", "MH", "ML"):
+        lvl = lv.get(nm)
+        if lvl is None: continue
+        if (nm == "MH" and lv.get("WH") == lvl) or (nm == "ML" and lv.get("WL") == lvl): continue
+        kind = classify(nm[1], lvl, o, last, hi, lo, atr)
+        sig = f"{label}|{nm}|{lvl:g}"
+        if kind and should_send(sent, sig, kind):
+            sent.setdefault(sig, []).append(kind)
+            if kind == "REJECTION" and (kind, nm[1]) in merged:      # same wick through 2 levels = same trade
+                i = merged[(kind, nm[1])]
+                out[i] = out[i].replace("\n", f"\n   (also rejected {NAMES[nm]} {fmt(lvl)})\n", 1)
+                continue
+            if kind == "REJECTION": merged[(kind, nm[1])] = len(out)
+            out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur))
+    if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
+
+def send(text):
+    if DRY: print(text); return
+    for n in range(0, len(text), 3800):
+        requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+                      data={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text[n:n + 3800]}, timeout=30)
+
+# ---------------- Upstox: universe, levels, quotes ----------------
+def uget(url, **kw):
+    h = {"Authorization": f"Bearer {os.environ['UPSTOX_TOKEN']}", "Accept": "application/json"}
+    r = requests.get(url, headers=h, timeout=30, **kw)
+    r.raise_for_status()
+    return r.json()
+
+def load(ex):
+    r = requests.get(INST.format(ex), timeout=90); r.raise_for_status()
+    return json.loads(gzip.decompress(r.content))
+
+def universe_upstox():
+    labels, order = {}, []
+    def add(k, l):
+        if k not in labels: labels[k] = l; order.append(k)
+    nse, bse = load("NSE"), load("BSE")
+    names = {i["instrument_key"]: i.get("trading_symbol") or i.get("name") for i in nse + bse}
+    isin = {i["instrument_key"]: i.get("isin") for i in nse + bse}
+    for data, ex in ((nse, "NSE"), (bse, "BSE")):                      # 1 F&O underlyings
+        for i in data:
+            if i.get("segment") == f"{ex}_FO" and i.get("instrument_type") == "FUT" and i.get("underlying_key"):
+                k = i["underlying_key"]; add(k, names.get(k) or i.get("underlying_symbol"))
+    best, now = {}, time.time() * 1000                                  # 2 MCX
+    for i in load("MCX"):
+        if i.get("segment") == "MCX_FO" and i.get("instrument_type") == "FUT" and i.get("expiry", 0) >= now:
+            s = i["underlying_symbol"]
+            if s not in best or i["expiry"] < best[s]["expiry"]: best[s] = i
+    for s, i in best.items(): add(i["instrument_key"], f"{s} (MCX)")
+    cash = []                                                           # 3 cash (NSE first, BSE-only after)
+    if CASH:
+        seen = {isin.get(k) for k in order if isin.get(k)}
+        for data, ex in ((nse, "NSE"), (bse, "BSE")):
+            for i in data:
+                if i.get("segment") == f"{ex}_EQ" and i.get("instrument_type") == "EQ":
+                    k, n = i["instrument_key"], i.get("isin")
+                    if k in labels or (n and n in seen): continue
+                    if n: seen.add(n)
+                    cash.append((k, f"{i.get('trading_symbol')} [{ex}]"))
+    return labels, order, cash
+
+def quotes(keys):
+    out = {}
+    for n in range(0, len(keys), 100):
+        d = uget(f"{UP}/market-quote/ohlc", params={"instrument_key": ",".join(keys[n:n + 100]), "interval": "1d"})
+        for v in d.get("data", {}).values(): out[v["instrument_token"]] = v
+    return out
+
+def filter_price(cash):
+    q = quotes([k for k, _ in cash]); ok = []
+    for k, l in cash:
+        v = q.get(k) or {}
+        p = v.get("last_price") or (v.get("ohlc") or {}).get("close")
+        if p and p >= MIN_PRICE: ok.append((k, l))
+    return ok
+
+def up_daily(key, today):
+    frm = today - dt.timedelta(days=HIST_DAYS)
+    c = uget(f"{UP}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}")["data"]["candles"]
+    return [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4]) for x in c]
+
+def build_levels(st, today):
+    t0, built = time.time(), 0
+    for k in st["order"]:
+        if k in st["levels"]: continue
+        if time.time() - t0 > BUILD_SECONDS: break
+        try: st["levels"][k] = analyze(up_daily(k, today), today)
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 429: print("rate limited, will resume"); break
+            st["levels"][k] = {}
+        except Exception: st["levels"][k] = {}
+        built += 1; time.sleep(CALL_GAP)
+    left = sum(1 for k in st["order"] if k not in st["levels"])
+    print(f"levels built {built}, remaining {left} of {len(st['order'])}")
+
+def is_open(key, now):
+    if now.weekday() > 4: return False
+    m = now.hour * 60 + now.minute
+    return 540 <= m < 1410 if "MCX" in key else 555 <= m <= 930
+
+# ---------------- crypto: Delta + CoinDCX ----------------
+def delta_universe():
+    d = requests.get(f"{DELTA}/v2/tickers", params={"contract_types": "perpetual_futures"}, timeout=30).json().get("result", [])
+    d.sort(key=lambda x: float(x.get("turnover_usd") or x.get("volume") or 0), reverse=True)
+    return [x["symbol"] for x in d[:DELTA_TOP]]
+
+def coindcx_universe():
+    if os.getenv("COINDCX_PAIRS"): return [p.strip() for p in os.environ["COINDCX_PAIRS"].split(",") if p.strip()]
+    r = requests.get(f"{CDCX_API}/exchange/v1/derivatives/futures/data/active_instruments",
+                     params={"margin_currency_short_name[]": "USDT"}, timeout=30).json()
+    return list(r)[:COINDCX_TOP]
+
+def delta_candles(sym):
+    end = int(time.time())
+    r = requests.get(f"{DELTA}/v2/history/candles", params={"symbol": sym, "resolution": "1d",
+                     "start": end - HIST_DAYS * 86400, "end": end}, timeout=30).json()["result"]
+    return sorted((dt.datetime.fromtimestamp(x["time"], UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
+
+def cdcx_candles(pair):
+    r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": pair, "interval": "1d", "limit": HIST_DAYS}, timeout=30).json()
+    return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
+
+def scan_crypto(now_utc, sent, lines):
+    today = now_utc.date()
+    jobs = []
+    try: jobs += [(f"DELTA:{s}", s, delta_candles) for s in delta_universe()]
+    except Exception as e: print("delta universe fail", e)
+    try: jobs += [(f"CDCX:{p}", p, cdcx_candles) for p in coindcx_universe()]
+    except Exception as e: print("coindcx universe fail", e)
+    done = 0
+    for label, sym, fn in jobs:
+        try:
+            c = fn(sym)
+            t = next((x for x in c if x[0] == today), None)
+            if not t: continue
+            evaluate(label, "", t[1], t[4], t[2], t[3], analyze(c, today), sent, lines); done += 1
+        except Exception as e: print("crypto fail", label, e)
+        time.sleep(0.15)
+    print(f"crypto scanned {done}/{len(jobs)}")
+
+# ---------------- main ----------------
+def main(now=None):
+    now = now or dt.datetime.now(IST); today = now.date()
+    try: st = json.load(open(STATE))
+    except Exception: st = {}
+    if st.get("date") != str(today):
+        st = {"date": str(today), "labels": {}, "order": [], "levels": {}, "sent": {}}
+    lines = []
+    if now.weekday() <= 4:
+        try:
+            if not st["labels"]:
+                labels, order, cash = universe_upstox()
+                cash = filter_price(cash) if cash else []
+                for k, l in cash: labels[k] = l; order.append(k)
+                st["labels"], st["order"] = labels, order
+                print(f"universe: {len(order)} instruments ({len(cash)} cash after price filter)")
+            build_levels(st, today)
+            keys = [k for k in st["order"] if is_open(k, now) and (st["levels"].get(k) or {}).get("lv")]
+            q = quotes(keys) if keys else {}
+            for k in keys:
+                v = q.get(k) or {}
+                last, o = v.get("last_price"), v.get("ohlc") or {}
+                if not last or not o.get("high"): continue
+                evaluate(st["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], st["levels"][k], st["sent"], lines)
+        except Exception as e:
+            print("upstox part failed:", repr(e))
+    if CRYPTO:
+        scan_crypto(now.astimezone(UTC), st["sent"], lines)
+    json.dump(st, open(STATE, "w"))
+    print(f"alerts={len(lines)}")
+    if lines: send(f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines))
+
+if __name__ == "__main__":
+    main()
