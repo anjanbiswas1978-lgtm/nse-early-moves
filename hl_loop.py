@@ -15,7 +15,7 @@ def run(mode):
 if now.weekday() > 4:
     print("Weekend, nothing to do"); sys.exit(0)
 
-if os.environ.get("REFRESH_LEVELS") == "1":
+if os.environ.get("REFRESH_LEVELS") == "0":
     print("levels rc =", run("levels"), flush=True)
 
 n = 0
