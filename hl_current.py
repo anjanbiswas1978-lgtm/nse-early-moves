@@ -24,7 +24,8 @@ UP = "https://api.upstox.com/v2"
 INST = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
 DELTA = os.getenv("DELTA_BASE", "https://api.india.delta.exchange")
 CDCX_PUB, CDCX_API = "https://public.coindcx.com", "https://api.coindcx.com"
-STATE = "state_cur.json"
+STATE = "state_cur.json"        # small: alerts sent, crypto state, outbox (checkpointed every 30 min)
+LEVELS_CACHE = "levels_cur.json"  # large, rebuildable: today's universe and levels (saved less often)
 NEAR = float(os.getenv("NEAR_PCT", "0.3")) / 100
 TOUCH_TOL = 0.0005
 MIN_PRICE = float(os.getenv("MIN_PRICE", "20"))
@@ -396,25 +397,33 @@ def main(now=None):
     now = now or dt.datetime.now(IST); today = now.date()
     try: st = json.load(open(STATE))
     except Exception: st = {}
+    try: cache = json.load(open(LEVELS_CACHE))
+    except Exception: cache = {}
+    if cache.get("date") != str(today):
+        if st.get("date") == str(today) and st.get("order"):   # older format kept the cache in STATE
+            cache = {k: st.get(k) or {} for k in ("labels", "levels", "fails")}
+            cache.update(date=str(today), order=st["order"])
+        else:
+            cache = {"date": str(today), "labels": {}, "order": [], "levels": {}, "fails": {}}
     crypto = crypto_state(st, now)                   # kept across the IST reset below
     outbox = st.get("outbox") or []                  # undelivered Telegram messages, also kept
     if st.get("date") != str(today):
-        st = {"date": str(today), "labels": {}, "order": [], "levels": {}, "sent": {}}
-    st["crypto"], st["outbox"] = crypto, outbox
+        st = {"date": str(today), "sent": {}}
+    st = {"date": st["date"], "sent": st.get("sent") or {}, "crypto": crypto, "outbox": outbox}
     lines = []
     if now.weekday() <= 4:
         try:
-            if not st["labels"]:
+            if not cache["labels"]:
                 labels, order, cash = universe_upstox()
                 cash = filter_price(cash) if cash else []
                 for k, l in cash: labels[k] = l; order.append(k)
-                st["labels"], st["order"] = labels, order
+                cache["labels"], cache["order"] = labels, order
                 print(f"universe: {len(order)} instruments ({len(cash)} cash after price filter)")
-            build_levels(st, today)
-            keys = [k for k in st["order"] if is_open(k, now) and (st["levels"].get(k) or {}).get("lv")]
+            build_levels(cache, today)
+            keys = [k for k in cache["order"] if is_open(k, now) and (cache["levels"].get(k) or {}).get("lv")]
             if keys:                                  # exchange holidays: see market_day.py
                 seg = lambda k: "MCX" if "MCX" in k else "EQ"
-                mcx = [(k, st["labels"].get(k)) for k in keys if seg(k) == "MCX"]
+                mcx = [(k, cache["labels"].get(k)) for k in keys if seg(k) == "MCX"]
                 traded = {"EQ": any(seg(k) == "EQ" for k in keys) and market_day.traded_today("EQ", now),
                           "MCX": bool(mcx) and market_day.traded_today("MCX", now, market_day.mcx_refs(mcx))}
                 keys = [k for k in keys if traded[seg(k)]]
@@ -423,7 +432,7 @@ def main(now=None):
                 v = q.get(k) or {}
                 last, o = v.get("last_price"), v.get("ohlc") or {}
                 if not last or not o.get("high"): continue
-                evaluate(st["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], st["levels"][k], st["sent"], lines)
+                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k], st["sent"], lines)
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
@@ -434,9 +443,9 @@ def main(now=None):
         try: send(text, outbox)                      # updates outbox itself, even if it raises
         except Exception as e:                       # never lose the state (and the outbox) to a send bug
             print("send failed:", repr(e))
-    tmp = STATE + ".tmp"                             # saved after sending, atomically
-    with open(tmp, "w") as f: json.dump(st, f)
-    os.replace(tmp, STATE)
+    for path, data in ((LEVELS_CACHE, cache), (STATE, st)):   # saved after sending, atomically
+        with open(path + ".tmp", "w") as f: json.dump(data, f)
+        os.replace(path + ".tmp", path)
 
 if __name__ == "__main__":
     main()

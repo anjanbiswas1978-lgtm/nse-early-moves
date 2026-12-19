@@ -59,7 +59,7 @@ jobs:
         run: |
           git config user.name "HL-bot"
           git config user.email "hl-bot@users.noreply.github.com"
-          git add state.json state_cur.json
+          git add state.json state_cur.json $(ls levels_cur.json 2>/dev/null)
           if git diff --cached --quiet; then exit 0; fi
           git commit -q -m "state [skip ci]"
           for i in 1 2 3 4; do

@@ -96,13 +96,23 @@ def already_started(wf, inputs, today):
 done_today = set()
 
 
-def checkpoint_state():
-    """Commit and push state_cur.json now (normally only at the end of the run), so HL levels,
-    which runs on another runner, can reuse the levels hl_current built today."""
+CHECKPOINT_MIN = int(os.environ.get("CHECKPOINT_MIN") or "30")
+STATE_FILES = ["state.json", "state_cur.json"]      # small: alerts sent, crypto state, outbox
+LEVELS_CACHE = "levels_cur.json"                     # ~1 MB on weekdays, rebuildable
+
+
+def checkpoint_state(with_levels=False):
+    """Commit and push the state files now, so a runner that dies mid-run (not only one that ends)
+    loses at most CHECKPOINT_MIN minutes of alert history. with_levels also pushes hl_current's level
+    cache, for HL levels (another runner) to reuse; it is otherwise pushed only at the end of a run,
+    to keep the repository small."""
     try:
         git = lambda *a: subprocess.run(["git", *a], check=True, timeout=120, capture_output=True)
         git("config", "user.name", "HL-bot"); git("config", "user.email", "hl-bot@users.noreply.github.com")
-        git("add", "state.json", "state_cur.json")
+        files = [f for f in STATE_FILES + ([LEVELS_CACHE] if with_levels else []) if os.path.exists(f)]
+        if not files:
+            return
+        git("add", *files)
         if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
             return
         git("commit", "-q", "-m", "state checkpoint [skip ci]")
@@ -125,7 +135,7 @@ def dispatch_daily(now):
         try:
             if not already_started(wf, inputs, now.date()):
                 if wf == "hl-levels.yml" and os.environ.get("GITHUB_ACTIONS") == "true":
-                    checkpoint_state()                  # share today's levels before it starts
+                    checkpoint_state(with_levels=True)  # share today's levels before it starts
                 args = ["workflow", "run", wf, "--ref", os.environ.get("GITHUB_REF_NAME", "main")]
                 for k, v in inputs.items():
                     args += ["-f", f"{k}={v}"]
@@ -158,11 +168,14 @@ def refresh_levels():
 def main():
     end = dt.datetime.now(IST) + dt.timedelta(minutes=RUN_MINUTES)
     print(f"scanning until {end:%d-%b %H:%M} IST", flush=True)
-    n = 0
+    n, last_checkpoint = 0, time.time()
     while dt.datetime.now(IST) < end:
         t0 = time.time(); n += 1
         now = dt.datetime.now(IST)
         print(f"--- scan #{n} at {now:%H:%M:%S} IST", flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true" and t0 - last_checkpoint >= CHECKPOINT_MIN * 60:
+            checkpoint_state()                          # scripts are not running now: files are complete
+            last_checkpoint = t0
         dispatch_daily(now)
         if os.environ.get("GITHUB_ACTIONS") == "true":
             refresh_levels()

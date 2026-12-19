@@ -279,11 +279,14 @@ def apply_min_price(uni):
 
 
 def shared_levels(today):
-    """Levels hl_current.py built today (state_cur.json, written by HL live) from the same daily
+    """Levels hl_current.py built today (levels_cur.json, pushed by HL live) from the same daily
     candles: its PWH/PWL/PMH/PML are exactly this scanner's pwh/pwl/pmh/pml, so they are reused
-    instead of downloading the candles a second time."""
-    st = load_json("state_cur.json", {})
-    return (st.get("levels") or {}) if st.get("date") == str(today) else {}
+    instead of downloading the candles a second time. (Older versions kept them in state_cur.json.)"""
+    for path in ("levels_cur.json", "state_cur.json"):
+        st = load_json(path, {})
+        if st.get("date") == str(today) and st.get("levels"):
+            return st["levels"]
+    return {}
 
 
 def from_shared(entry, cur_wk, cur_mo):
