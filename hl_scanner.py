@@ -95,13 +95,26 @@ def load_json(path, default):
 
 
 def save_json(path, obj):
-    with open(path, "w") as f:
+    """Write to a temp file, then rename: a job killed mid-write never leaves a half-written file
+    (which the always-run commit step would otherwise commit)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(obj, f, separators=(",", ":"))
+    os.replace(tmp, path)
 
 
 def get(url, params=None, retries=4):
+    """Upstox GET. Retries 429s and network errors (timeouts, resets); returns the last response,
+    or None if every attempt failed at the network level. Raises PermissionError on 401/403."""
+    r = None
     for attempt in range(retries):
-        r = requests.get(url, headers=HDR, params=params, timeout=30)
+        try:
+            r = requests.get(url, headers=HDR, params=params, timeout=30)
+        except requests.RequestException as e:
+            print(f"network error ({type(e).__name__}), attempt {attempt + 1}/{retries}: {url[:90]}")
+            r = None
+            time.sleep(3 * (attempt + 1))
+            continue
         if r.status_code == 429:
             time.sleep(8 * (attempt + 1))
             continue
@@ -116,10 +129,17 @@ def fmt(x):
 
 
 # ----------------------------------------------------------------- universe
-def fetch_instruments(exch):
-    r = requests.get(INSTR_URL.format(exch), timeout=120)
-    r.raise_for_status()
-    return json.loads(gzip.GzipFile(fileobj=io.BytesIO(r.content)).read())
+def fetch_instruments(exch, tries=3):
+    for attempt in range(tries):
+        try:
+            r = requests.get(INSTR_URL.format(exch), timeout=120)
+            r.raise_for_status()
+            return json.loads(gzip.GzipFile(fileobj=io.BytesIO(r.content)).read())
+        except (requests.RequestException, OSError, ValueError) as e:
+            if attempt == tries - 1:
+                raise
+            print(f"instrument list {exch} failed ({e}), retrying")
+            time.sleep(10 * (attempt + 1))
 
 
 def build_universe():
@@ -185,6 +205,8 @@ def compute_levels(key):
     frm = today - dt.timedelta(days=75)
     url = f"{API}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}"
     r = get(url)
+    if r is None:                                   # every attempt failed at the network level
+        raise ConnectionError(f"no response for {key}")
     if r.status_code != 200:
         return None
     candles = (r.json().get("data") or {}).get("candles") or []
@@ -222,12 +244,23 @@ def levels_mode():
             del items[k]
     todo = [k for k in uni if not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
     print(f"universe={len(uni)} to_refresh={len(todo)}")
-    done = 0
+    done, failed, streak, note = 0, 0, 0, ""
     try:
         for k in todo:
             if (time.time() - start) / 60 > MAX_MINUTES:
+                note = f" Stopped at the {MAX_MINUTES:g}-minute cap."
                 break
-            lv = compute_levels(k)
+            try:
+                lv = compute_levels(k)
+                streak = 0
+            except PermissionError:
+                raise
+            except Exception as e:                  # one bad instrument must not end the job
+                print("levels failed", k, repr(e)[:150])
+                lv, failed, streak = None, failed + 1, streak + 1
+                if streak >= 25:                    # network is down, not one bad symbol: stop, keep what we have
+                    note = f" Stopped after {streak} errors in a row: {repr(e)[:120]}"
+                    break
             if lv:
                 lv.update(uni[k])
                 items[k] = lv
@@ -240,11 +273,12 @@ def levels_mode():
     except PermissionError as e:
         tg(f"⚠️ HL scanner levels job: {e}")
         raise
-    store["updated"] = now_ist().isoformat()
-    save_json(LEVELS_FILE, store)
+    finally:                                        # always keep the levels computed so far
+        store["updated"] = now_ist().isoformat()
+        save_json(LEVELS_FILE, store)
     fresh = sum(1 for v in items.values() if v.get("wk") == cur_wk and v.get("mo") == cur_mo)
     tg(f"📚 HL levels refreshed: {fresh}/{len(uni)} instruments ready "
-       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}).")
+       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}), {done} checked, {failed} errors.{note}")
 
 
 # ----------------------------------------------------------------- scan
@@ -276,8 +310,8 @@ def fetch_quotes(keys):
     for i in range(0, len(keys), 100):
         batch = keys[i:i + 100]
         r = get(f"{API}/market-quote/quotes", params={"instrument_key": ",".join(batch)})
-        if r.status_code != 200:
-            print("quote error", r.status_code, r.text[:150])
+        if r is None or r.status_code != 200:
+            print("quote error", "network" if r is None else f"{r.status_code} {r.text[:150]}")
             continue
         for q in (r.json().get("data") or {}).values():
             tokn = q.get("instrument_token")
@@ -290,7 +324,7 @@ def fetch_quotes(keys):
 def intraday_candles(key, tf, offset_min, now):
     """Today's completed tf-minute candles, built from 1-minute data. Returns [(idx, start_min, [o,h,l,c])]."""
     r = get(f"{API}/historical-candle/intraday/{quote(key, safe='')}/1minute")
-    if r.status_code != 200:
+    if r is None or r.status_code != 200:
         return []
     raw = (r.json().get("data") or {}).get("candles") or []
     buckets = {}
