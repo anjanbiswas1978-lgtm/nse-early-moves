@@ -16,7 +16,7 @@ Alert states per level (highest state wins, each state alerts once per day):
              original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
 Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
+Optional env: HL_SCAN_VERBOSE (1 = Telegram status messages for a hand-run scan), NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
               INCLUDE_MCX (1), MCX_ROLL_DAYS (2), RJ_ENABLE (1), RJ_TF (15), RJ_WICK (0.5), RJ_SL_BUF (0.10), MAX_MINUTES (50), FORCE (1 = ignore market hours)
 """
 import gzip
@@ -402,7 +402,10 @@ def is_rejection(b, level, side):
     return None
 
 
-MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+# Telegram status messages for a hand-run debug scan ("started", "no alerts", ...). This used to be
+# switched on by GITHUB_EVENT_NAME == workflow_dispatch (the old HL scan workflow), but HL live now
+# restarts itself with workflow_dispatch, which would send these on every 5-minute scan.
+MANUAL = os.environ.get("HL_SCAN_VERBOSE") == "1"
 
 
 def scan_mode():
