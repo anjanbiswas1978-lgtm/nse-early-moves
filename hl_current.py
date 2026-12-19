@@ -15,6 +15,7 @@ Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural l
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
 import upstox_rl
+import paper
 import market_day
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -138,7 +139,20 @@ def should_send(sent, sig, kind):
     if kind in done: return False
     return RANK[kind] >= max((RANK[k] for k in done), default=0)
 
-def evaluate(label, cur, o, last, hi, lo, info, sent, lines):
+def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr):
+    """Hand the firm trade of an alert (the plan render() shows) to the paper trader."""
+    side = nm[1]
+    if kind in ("BREAKOUT", "BREAKDOWN"):
+        p, tag = breakout_plan(side, lvl, last, atr)
+        order, d = ("limit" if tag else "market"), (1 if side == "H" else -1)
+    elif kind == "REJECTION":
+        p, _ = reject_plan(side, lvl, last, hi, lo, atr)
+        order, d = "market", (-1 if side == "H" else 1)
+    else:
+        return                                       # NEAR / TOUCH: conditional, not traded
+    paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo)
+
+def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None):
     lv, atr = info.get("lv", {}), info.get("atr", 0)
     if not lv or atr <= 0: return
     out, merged = [], {}
@@ -156,6 +170,8 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines):
                 continue
             if kind == "REJECTION": merged[(kind, nm[1])] = len(out)
             out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur))
+            try: paper_trade(key or label, label, kind, nm, lvl, last, hi, lo, atr)
+            except Exception as e: print("paper trade not recorded:", repr(e))   # never stops alerts
     if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
 
 OUTBOX_MAX_AGE = int(os.getenv("OUTBOX_MAX_AGE_MIN", "60")) * 60   # undelivered alerts older than this are dropped
@@ -432,7 +448,7 @@ def main(now=None):
                 v = q.get(k) or {}
                 last, o = v.get("last_price"), v.get("ohlc") or {}
                 if not last or not o.get("high"): continue
-                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k], st["sent"], lines)
+                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k], st["sent"], lines, k)
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
