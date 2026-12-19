@@ -152,11 +152,60 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines):
             out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur))
     if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
 
-def send(text):
+OUTBOX_MAX_AGE = int(os.getenv("OUTBOX_MAX_AGE_MIN", "60")) * 60   # undelivered alerts older than this are dropped
+
+def chunks(text, limit=3800):
+    """Split on blank lines (between instruments) so an alert is never cut in two."""
+    out, cur = [], ""
+    for block in text.split("\n\n"):
+        while len(block) > limit:
+            out.append(block[:limit]); block = block[limit:]
+        if cur and len(cur) + 2 + len(block) > limit:
+            out.append(cur); cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    return out + ([cur] if cur else [])
+
+def post(text):
+    """One Telegram message. True only if Telegram accepted it; retries 429s and network errors."""
+    tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not tok or not chat:
+        print("telegram secrets missing"); return False
+    for attempt in range(3):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                              data={"chat_id": chat, "text": text}, timeout=30)
+        except requests.RequestException as e:
+            print("telegram error:", type(e).__name__); time.sleep(3 * (attempt + 1)); continue
+        if r.status_code == 200:
+            return True
+        if r.status_code == 429:
+            try: wait = float((r.json().get("parameters") or {}).get("retry_after", 5))
+            except ValueError: wait = 5
+            time.sleep(min(wait + 1, 60)); continue
+        print("telegram", r.status_code, r.text[:200])
+        if 400 <= r.status_code < 500: return False   # bad request/token: retrying now won't help
+        time.sleep(3 * (attempt + 1))
+    return False
+
+def send(text, outbox):
+    """Send text, then anything still in outbox. Undelivered chunks stay in outbox (a list of
+    [epoch, text]) for the next run, so a Telegram failure delays alerts instead of losing them."""
     if DRY: print(text); return
-    for n in range(0, len(text), 3800):
-        requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
-                      data={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text[n:n + 3800]}, timeout=30)
+    queue = [list(x) for x in outbox] + [[time.time(), c] for c in (chunks(text) if text else [])]
+    i = 0
+    try:
+        while i < len(queue):
+            t, c = queue[i]
+            age = time.time() - t
+            if age > OUTBOX_MAX_AGE:
+                print(f"dropping undelivered alert from {age / 60:.0f} min ago"); i += 1; continue
+            msg = c if age < 60 else f"(delayed {age / 60:.0f} min - check price before acting)\n" + c
+            if not post(msg):
+                print(f"telegram send failed, {len(queue) - i} message(s) kept for the next run"); break
+            i += 1
+    finally:                                         # whatever was not confirmed delivered stays queued
+        outbox[:] = [q for q in queue[i:] if time.time() - q[0] <= OUTBOX_MAX_AGE]
 
 # ---------------- Upstox: universe, levels, quotes ----------------
 def uget(url, **kw):
@@ -334,9 +383,10 @@ def main(now=None):
     try: st = json.load(open(STATE))
     except Exception: st = {}
     crypto = crypto_state(st, now)                   # kept across the IST reset below
+    outbox = st.get("outbox") or []                  # undelivered Telegram messages, also kept
     if st.get("date") != str(today):
         st = {"date": str(today), "labels": {}, "order": [], "levels": {}, "sent": {}}
-    st["crypto"] = crypto
+    st["crypto"], st["outbox"] = crypto, outbox
     lines = []
     if now.weekday() <= 4:
         try:
@@ -364,9 +414,15 @@ def main(now=None):
             print("upstox part failed:", repr(e))
     if CRYPTO:
         scan_crypto(now.astimezone(UTC), crypto["sent"], lines)
-    json.dump(st, open(STATE, "w"))
     print(f"alerts={len(lines)}")
-    if lines: send(f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines))
+    text = f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines) if lines else ""
+    if text or outbox:
+        try: send(text, outbox)                      # updates outbox itself, even if it raises
+        except Exception as e:                       # never lose the state (and the outbox) to a send bug
+            print("send failed:", repr(e))
+    tmp = STATE + ".tmp"                             # saved after sending, atomically
+    with open(tmp, "w") as f: json.dump(st, f)
+    os.replace(tmp, STATE)
 
 if __name__ == "__main__":
     main()
