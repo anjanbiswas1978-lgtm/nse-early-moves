@@ -6,7 +6,7 @@ Two-stage design to respect Upstox rate limits:
   2) 5-min candles only for the shortlist -> 7-clue score
 Clues (each 0..2, signed): vol, coil, flow, rs, orb, level, pos
 """
-import os, sys, gzip, json, time, datetime as dt
+import os, sys, gzip, json, time, html, re, datetime as dt
 from urllib.parse import quote as urlq
 from zoneinfo import ZoneInfo
 import requests
@@ -72,14 +72,58 @@ def status(text):
             pass
 
 
+def plain(text):
+    """HTML message -> plain text (tags removed, &amp; etc. turned back into characters)."""
+    return html.unescape(re.sub(r"</?[a-z]+>", "", text))
+
+
+def chunks(text, limit=3900):
+    """Split on blank lines (between alerts) so no chunk ends inside an HTML tag."""
+    out, cur = [], ""
+    for block in text.split("\n\n"):
+        while len(block) > limit:                  # a single huge block: fall back to a hard cut
+            out.append(block[:limit]); block = block[limit:]
+        if cur and len(cur) + 2 + len(block) > limit:
+            out.append(cur); cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    if cur:
+        out.append(cur)
+    return out
+
+
+def tg_post(data):
+    for attempt in range(3):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=data, timeout=20)
+        except requests.RequestException as e:
+            log("telegram error", e); time.sleep(2); continue
+        if r.status_code == 429:
+            try:
+                wait = float((r.json().get("parameters") or {}).get("retry_after", 5))
+            except ValueError:
+                wait = 5
+            time.sleep(min(wait + 1, 60)); continue
+        return r
+    return None
+
+
 def tg(text):
+    """Alerts in Telegram HTML. Every chunk's reply is checked; if Telegram rejects the HTML,
+    the chunk is re-sent as plain text so the alert is not lost."""
     if DRY_RUN or not (TG_TOKEN and TG_CHAT):
-        print(text.replace("<b>", "").replace("</b>", "")); return
-    for i in range(0, len(text), 3900):
-        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                      data={"chat_id": TG_CHAT, "text": text[i:i + 3900],
-                            "parse_mode": "HTML", "disable_web_page_preview": True},
-                      timeout=20)
+        print(plain(text)); return
+    for chunk in chunks(text):
+        r = tg_post({"chat_id": TG_CHAT, "text": chunk, "parse_mode": "HTML",
+                     "disable_web_page_preview": True})
+        if r is not None and r.status_code == 200:
+            continue
+        err = "no response" if r is None else f"{r.status_code} {r.text[:200]}"
+        log("telegram HTML send failed:", err, "- re-sending as plain text")
+        DIAG.setdefault("telegram", err)
+        r = tg_post({"chat_id": TG_CHAT, "text": plain(chunk), "disable_web_page_preview": True})
+        if r is None or r.status_code != 200:
+            log("telegram plain send failed too:", "no response" if r is None else f"{r.status_code} {r.text[:200]}")
 
 
 # ---------------------------------------------------------------- universe
@@ -320,6 +364,11 @@ def trade_plan(meta, up, allb, today_bars):
 SENT = set()   # underlyings already alerted today: never alert the same one twice
 
 
+def esc(x):
+    """Escape &, < and > for Telegram HTML (e.g. M&M, the F&O tag)."""
+    return html.escape(str(x), quote=False)
+
+
 def fmt(meta, r):
     side_up = r["up"] >= r["dn"]
     sc, opp = (r["up"], r["dn"]) if side_up else (r["dn"], r["up"])
@@ -334,7 +383,7 @@ def fmt(meta, r):
     if pl:
         tg_ = " · ".join(f"T{i + 1} {t:.2f}" for i, t in enumerate(pl["targets"]))
         plan = (f"\nEntry ~{pl['entry']:.2f} · SL {pl['sl']:.2f} ({pl['risk_pct']:.2f}%)\n{tg_}")
-    return (f"{icon} <b>{label}</b> · {meta['sym']} [{meta['tag']}]\n"
+    return (f"{icon} <b>{label}</b> · {esc(meta['sym'])} [{esc(meta['tag'])}]\n"
             f"Score {sc} ({r['up']}↑ {r['dn']}↓) · LTP {r['ltp']:.2f} · {r['chg']:+.2f}%{rs}\n{cl}{plan}")
 
 
