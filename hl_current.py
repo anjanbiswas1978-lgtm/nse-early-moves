@@ -283,12 +283,31 @@ def scan_crypto(now_utc, sent, lines):
     print(f"crypto scanned {done}/{len(jobs)}")
 
 # ---------------- main ----------------
+CRYPTO_PREFIXES = ("DELTA:", "CDCX:")
+
+
+def crypto_state(st, now):
+    """Crypto alert dedupe, reset on the UTC date (crypto daily candles and levels roll at 00:00 UTC
+    = 05:30 IST). Sharing the IST-dated "sent" made every crypto alert re-fire after midnight IST."""
+    utc_day = str(now.astimezone(UTC).date())
+    c = st.get("crypto")
+    if isinstance(c, dict) and c.get("date") == utc_day and isinstance(c.get("sent"), dict):
+        return c
+    if c is None and st.get("date") == str(now.date()) == utc_day:
+        # first run after this change: carry over today's crypto entries from the old shared "sent"
+        # (only when the IST and UTC dates agree, i.e. they all belong to this UTC day)
+        return {"date": utc_day, "sent": {k: v for k, v in (st.get("sent") or {}).items()
+                                          if k.startswith(CRYPTO_PREFIXES)}}
+    return {"date": utc_day, "sent": {}}
+
 def main(now=None):
     now = now or dt.datetime.now(IST); today = now.date()
     try: st = json.load(open(STATE))
     except Exception: st = {}
+    crypto = crypto_state(st, now)                   # kept across the IST reset below
     if st.get("date") != str(today):
         st = {"date": str(today), "labels": {}, "order": [], "levels": {}, "sent": {}}
+    st["crypto"] = crypto
     lines = []
     if now.weekday() <= 4:
         try:
@@ -315,7 +334,7 @@ def main(now=None):
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
-        scan_crypto(now.astimezone(UTC), st["sent"], lines)
+        scan_crypto(now.astimezone(UTC), crypto["sent"], lines)
     json.dump(st, open(STATE, "w"))
     print(f"alerts={len(lines)}")
     if lines: send(f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines))
