@@ -77,6 +77,24 @@ def already_started(wf, inputs, today):
 done_today = set()
 
 
+def checkpoint_state():
+    """Commit and push state_cur.json now (normally only at the end of the run), so HL levels,
+    which runs on another runner, can reuse the levels hl_current built today."""
+    try:
+        git = lambda *a: subprocess.run(["git", *a], check=True, timeout=120, capture_output=True)
+        git("config", "user.name", "HL-bot"); git("config", "user.email", "hl-bot@users.noreply.github.com")
+        git("add", "state.json", "state_cur.json")
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
+            return
+        git("commit", "-q", "-m", "state checkpoint [skip ci]")
+        branch = os.environ.get("GITHUB_REF_NAME", "main")
+        git("pull", "-q", "--rebase", "-X", "theirs", "--autostash", "origin", branch)
+        git("push", "-q", "origin", f"HEAD:{branch}")
+        print("state checkpoint pushed", flush=True)
+    except Exception as e:                              # HL levels then downloads more itself
+        print("state checkpoint failed:", e, flush=True)
+
+
 def dispatch_daily(now):
     if not DISPATCH or now.weekday() > 4:
         return
@@ -87,6 +105,8 @@ def dispatch_daily(now):
             continue
         try:
             if not already_started(wf, inputs, now.date()):
+                if wf == "hl-levels.yml" and os.environ.get("GITHUB_ACTIONS") == "true":
+                    checkpoint_state()                  # share today's levels before it starts
                 args = ["workflow", "run", wf, "--ref", os.environ.get("GITHUB_REF_NAME", "main")]
                 for k, v in inputs.items():
                     args += ["-f", f"{k}={v}"]

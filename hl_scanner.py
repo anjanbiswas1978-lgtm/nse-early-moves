@@ -247,6 +247,23 @@ def compute_levels(key):
             "wk": f"{cur_wk[0]}-{cur_wk[1]}", "mo": f"{cur_mo[0]}-{cur_mo[1]}"}
 
 
+def shared_levels(today):
+    """Levels hl_current.py built today (state_cur.json, written by HL live) from the same daily
+    candles: its PWH/PWL/PMH/PML are exactly this scanner's pwh/pwl/pmh/pml, so they are reused
+    instead of downloading the candles a second time."""
+    st = load_json("state_cur.json", {})
+    return (st.get("levels") or {}) if st.get("date") == str(today) else {}
+
+
+def from_shared(entry, cur_wk, cur_mo):
+    """Our level entry from an hl_current entry, or None if it is missing or incomplete (then the
+    candles are downloaded here as before, e.g. a previous week with no trading days)."""
+    lv = (entry or {}).get("lv") or {}
+    if not all(isinstance(lv.get(k), (int, float)) for k in ("PWH", "PWL", "PMH", "PML")):
+        return None
+    return {"pwh": lv["PWH"], "pwl": lv["PWL"], "pmh": lv["PMH"], "pml": lv["PML"], "wk": cur_wk, "mo": cur_mo}
+
+
 def levels_mode():
     start = time.time()
     today = now_ist().date()
@@ -260,13 +277,18 @@ def levels_mode():
         if k not in uni:
             del items[k]
     todo = [k for k in uni if not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
-    print(f"universe={len(uni)} to_refresh={len(todo)}")
-    done, failed, streak, note = 0, 0, 0, ""
+    shared = shared_levels(today)
+    print(f"universe={len(uni)} to_refresh={len(todo)} shared_from_hl_current={len(shared)}")
+    done, failed, streak, note, reused = 0, 0, 0, "", 0
     try:
         for k in todo:
             if (time.time() - start) / 60 > MAX_MINUTES:
                 note = f" Stopped at the {MAX_MINUTES:g}-minute cap."
                 break
+            lv = from_shared(shared.get(k), cur_wk, cur_mo)
+            if lv:                                  # no download needed
+                lv.update(uni[k]); items[k] = lv; reused += 1
+                continue
             try:
                 lv = compute_levels(k)
                 streak = 0
@@ -295,7 +317,8 @@ def levels_mode():
         save_json(LEVELS_FILE, store)
     fresh = sum(1 for v in items.values() if v.get("wk") == cur_wk and v.get("mo") == cur_mo)
     tg(f"📚 HL levels refreshed: {fresh}/{len(uni)} instruments ready "
-       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}), {done} checked, {failed} errors.{note}")
+       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}), {reused} reused from HL live, "
+       f"{done} downloaded, {failed} errors.{note}")
 
 
 # ----------------------------------------------------------------- scan
