@@ -194,15 +194,26 @@ def build_universe():
                     best[u] = (exp, r)
         for u, (_, r) in best.items():
             uni[r["instrument_key"]] = {"sym": r["trading_symbol"], "seg": "MCX", "fno": False}
-    # 4) BSE-only cash (BSE copies of NSE stocks share the same levels, so skipped)
+    # 4) BSE-only cash. Matched by ISIN, not symbol: a company's BSE symbol can differ from its NSE one
+    #    (it was then scanned twice), and an unrelated BSE company can share an NSE symbol (it was then
+    #    skipped). Only company shares (ISIN "INE..."): BSE_EQ also lists government securities and
+    #    state loans (IN0..IN9) and mutual fund / ETF units (INF).
     if INCLUDE_BSE:
+        nse_isins = {isin_of(r) for r in nse
+                     if r.get("segment") == "NSE_EQ" and r.get("instrument_type") == "EQ"}
         bse = fetch_instruments("BSE")
         for r in bse:
-            if r.get("segment") == "BSE_EQ":
-                s = r.get("trading_symbol")
-                if s and s not in eq:
-                    uni.setdefault(r["instrument_key"], {"sym": s, "seg": "BSE", "fno": False})
+            if r.get("segment") != "BSE_EQ":
+                continue
+            s, isin = r.get("trading_symbol"), isin_of(r)
+            if s and isin.startswith("INE") and isin not in nse_isins:
+                uni.setdefault(r["instrument_key"], {"sym": s, "seg": "BSE", "fno": False})
     return uni
+
+
+def isin_of(r):
+    """ISIN of an equity instrument: the isin field, else the part of the key after '|'."""
+    return (r.get("isin") or str(r.get("instrument_key", "")).split("|", 1)[-1]).upper()
 
 
 # ----------------------------------------------------------------- levels
