@@ -9,9 +9,12 @@ on:
     - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
+      # reaches the shell only as $RUN_MINUTES (env:), checked to be a number, never pasted
+      # into a run: script (the old end_ist input was, which allowed script injection)
       minutes:
-        description: "Scan for this many minutes before handing over (max ~335)"
-        default: "330"
+        description: "Scan for this many minutes before handing over (max 335)"
+        type: number
+        default: 330
 
 concurrency:
   group: hl-live

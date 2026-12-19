@@ -5,11 +5,16 @@ run-name: early-moves ${{ inputs.session || 'EQ' }}
 on:
   workflow_dispatch:
     inputs:
+      # inputs reach the scripts only through env: (never pasted into a run: script)
       session:
         description: "EQ or MCX"
+        type: choice
+        options: [EQ, MCX]
         default: "EQ"
       dry_run:
         description: "1 = print only, no Telegram"
+        type: choice
+        options: ["0", "1"]
         default: "0"
       end_hhmm:
         description: "Stop time IST, HH:MM"
