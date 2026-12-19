@@ -223,19 +223,48 @@ def up_daily(key, today):
     c = uget(f"{UP}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}")["data"]["candles"]
     return [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4]) for x in c]
 
+LEVEL_TRIES = int(os.getenv("LEVEL_TRIES", "3"))     # tries per instrument per day on transient errors
+FAIL_STREAK = 10                                     # this many failures in a row = outage: stop this run
+
 def build_levels(st, today):
-    t0, built = time.time(), 0
+    """Fetch daily candles and build levels for instruments not built yet today.
+    Transient errors (network, 5xx, bad JSON) are retried in later runs, up to LEVEL_TRIES per day;
+    only a definite client error (4xx other than 429) or running out of tries drops an instrument
+    for the day. Previously any single error dropped it for the whole day."""
+    t0, built, streak, retrying = time.time(), 0, 0, 0
+    fails = st.setdefault("fails", {})
     for k in st["order"]:
         if k in st["levels"]: continue
         if time.time() - t0 > BUILD_SECONDS: break
-        try: st["levels"][k] = analyze(up_daily(k, today), today)
+        try:
+            st["levels"][k] = analyze(up_daily(k, today), today)
+            fails.pop(k, None); streak = 0
         except requests.HTTPError as e:
-            if e.response is not None and e.response.status_code == 429: print("rate limited, will resume"); break
-            st["levels"][k] = {}
-        except Exception: st["levels"][k] = {}
+            code = e.response.status_code if e.response is not None else None
+            if code == 429: print("rate limited, will resume"); break
+            if code is not None and 400 <= code < 500:    # bad instrument / request: retrying won't help
+                print(f"levels: {k} rejected ({code}), skipped today")
+                st["levels"][k] = {}
+            else:
+                streak += 1; retrying += _level_fail(st, k, f"HTTP {code}")
+        except Exception as e:                          # network error, timeout, unexpected response
+            streak += 1; retrying += _level_fail(st, k, repr(e)[:80])
         built += 1; time.sleep(CALL_GAP)
+        if streak >= FAIL_STREAK:
+            print(f"levels: {streak} failures in a row, stopping until the next run"); break
     left = sum(1 for k in st["order"] if k not in st["levels"])
-    print(f"levels built {built}, remaining {left} of {len(st['order'])}")
+    print(f"levels built {built}, remaining {left} of {len(st['order'])}" + (f", {retrying} to retry" if retrying else ""))
+
+def _level_fail(st, k, why):
+    """Count a transient failure. Returns 1 if the instrument will be retried in a later run."""
+    n = st["fails"][k] = st["fails"].get(k, 0) + 1
+    if n >= LEVEL_TRIES:
+        print(f"levels: {k} failed {n} times ({why}), skipped today")
+        st["levels"][k] = {}
+        st["fails"].pop(k)
+        return 0
+    print(f"levels: {k} failed ({why}), will retry ({n}/{LEVEL_TRIES})")
+    return 1
 
 def is_open(key, now):
     if now.weekday() > 4: return False
