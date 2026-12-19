@@ -18,8 +18,8 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: write     # commits state files
+  actions: write      # starts its next run, HL levels and early-moves
 
 jobs:
   live:
@@ -39,7 +39,7 @@ jobs:
           ref: ${{ github.ref_name }}   # branch tip now, not the commit from when this run was queued
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
           cache: pip
       - run: pip install -r requirements.txt
       - name: Check inputs

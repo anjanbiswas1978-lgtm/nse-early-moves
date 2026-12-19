@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: write     # commits levels.json
 
 jobs:
   levels:
@@ -19,8 +19,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: pip install requests
+          python-version-file: .python-version
+          cache: pip
+      - run: pip install -r requirements.txt
       - name: Refresh levels
         run: |
           # share of Upstox's ~2000 calls / 30 min (see upstox_rl.py and BUDGETS in hl_loop.py):
