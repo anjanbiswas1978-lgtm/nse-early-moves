@@ -14,7 +14,11 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
 CYCLE_RESERVE = 20      # each cycle's scripts must finish this many seconds before the next is due
-RUN_MINUTES = int(os.environ.get("RUN_MINUTES") or "330")
+# Capped here, not only in the workflow: a job-level env: value wins over one written to GITHUB_ENV,
+# so the workflow's own cap did not apply. 330 min + a last cycle (up to ~10 min if a script hangs)
+# + setup and the state save stays inside the job's 350-minute timeout.
+MAX_RUN_MINUTES = 330
+RUN_MINUTES = min(int(os.environ.get("RUN_MINUTES") or MAX_RUN_MINUTES), MAX_RUN_MINUTES)
 PREV = os.environ.get("PREV_SCAN", "1") == "1"   # set PREV_SCAN=0 to mute the previous-candle scanner
 DISPATCH = os.environ.get("DISPATCH", "1") == "1"  # set DISPATCH=0 to stop starting other workflows
 

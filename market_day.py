@@ -10,7 +10,6 @@ minute after the open, before anything has traded.
 
 A "traded" answer is cached for the day in a temp file shared by hl_scanner.py and hl_current.py;
 a "not traded" answer is re-checked after RECHECK_SEC, so a late open is picked up."""
-import datetime as dt
 import json
 import os
 import tempfile

@@ -12,7 +12,7 @@ on:
       # reaches the shell only as $RUN_MINUTES (env:), checked to be a number, never pasted
       # into a run: script (the old end_ist input was, which allowed script injection)
       minutes:
-        description: "Scan for this many minutes before handing over (max 335)"
+        description: "Scan for this many minutes before handing over (max 330)"
         type: number
         default: 330
 
@@ -48,7 +48,7 @@ jobs:
       - name: Check inputs
         run: |
           case "$RUN_MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1;; esac
-          if [ "$RUN_MINUTES" -gt 335 ]; then echo "RUN_MINUTES=335" >> "$GITHUB_ENV"; fi
+          # values over 330 are capped by hl_loop.py (MAX_RUN_MINUTES), to stay inside timeout-minutes
       - name: Telegram heartbeat
         run: |
           curl -s -o /dev/null -w "telegram http %{http_code}\n" \
