@@ -224,7 +224,9 @@ def compute_levels(key):
     r = get(url)
     if r is None:                                   # every attempt failed at the network level
         raise ConnectionError(f"no response for {key}")
-    if r.status_code != 200:
+    if r.status_code == 429 or r.status_code >= 500:  # temporary: an error, retried, never "no data"
+        raise RuntimeError(f"HTTP {r.status_code} for {key}")
+    if r.status_code != 200:                        # definite (e.g. 400 unknown instrument): no data
         return None
     candles = (r.json().get("data") or {}).get("candles") or []
     cur_wk = today.isocalendar()[:2]
@@ -276,9 +278,17 @@ def levels_mode():
     for k in list(items):
         if k not in uni:
             del items[k]
-    todo = [k for k in uni if not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
+    # Instruments that gave no levels this week/month (too little history, unknown to Upstox) are
+    # remembered and not downloaded again until the week or month changes; they used to be retried
+    # every day, filling the run up to MAX_MINUTES.
+    period = f"{cur_wk}|{cur_mo}"
+    nodata = store["nodata"] = {k: p for k, p in (store.get("nodata") or {}).items()
+                                if k in uni and p == period}
+    todo = [k for k in uni if nodata.get(k) != period
+            and not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
     shared = shared_levels(today)
-    print(f"universe={len(uni)} to_refresh={len(todo)} shared_from_hl_current={len(shared)}")
+    print(f"universe={len(uni)} to_refresh={len(todo)} no_data_skipped={len(nodata)} "
+          f"shared_from_hl_current={len(shared)}")
     done, failed, streak, note, reused = 0, 0, 0, "", 0
     try:
         for k in todo:
@@ -292,6 +302,8 @@ def levels_mode():
             try:
                 lv = compute_levels(k)
                 streak = 0
+                if not lv:                          # answered, but no levels: skip until next week/month
+                    nodata[k] = period
             except PermissionError:
                 raise
             except Exception as e:                  # one bad instrument must not end the job
@@ -303,6 +315,7 @@ def levels_mode():
             if lv:
                 lv.update(uni[k])
                 items[k] = lv
+                nodata.pop(k, None)
             elif k in items:
                 items[k].update(uni[k])
             done += 1
@@ -318,7 +331,7 @@ def levels_mode():
     fresh = sum(1 for v in items.values() if v.get("wk") == cur_wk and v.get("mo") == cur_mo)
     tg(f"📚 HL levels refreshed: {fresh}/{len(uni)} instruments ready "
        f"(F&O {sum(1 for v in items.values() if v.get('fno'))}), {reused} reused from HL live, "
-       f"{done} downloaded, {failed} errors.{note}")
+       f"{done} downloaded, {len(nodata)} without data (skipped until next week/month), {failed} errors.{note}")
 
 
 # ----------------------------------------------------------------- scan
