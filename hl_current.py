@@ -29,6 +29,11 @@ NEAR = float(os.getenv("NEAR_PCT", "0.3")) / 100
 TOUCH_TOL = 0.0005
 MIN_PRICE = float(os.getenv("MIN_PRICE", "20"))
 BUILD_SECONDS = int(os.getenv("BUILD_SECONDS", "200"))   # level-building time per run
+CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)  # epoch set by hl_loop.py; 0 = none
+SCAN_RESERVE = int(os.getenv("SCAN_RESERVE", "100"))      # s kept for quotes + crypto after level building
+
+def time_left():
+    return CYCLE_DEADLINE - time.time() if CYCLE_DEADLINE else float("inf")
 CALL_GAP = float(os.getenv("CALL_GAP", "0.9"))           # s between Upstox history calls (rate limit)
 DELTA_TOP = int(os.getenv("DELTA_TOP", "44"))
 COINDCX_TOP = int(os.getenv("COINDCX_TOP", "60"))
@@ -284,7 +289,7 @@ def build_levels(st, today):
     fails = st.setdefault("fails", {})
     for k in st["order"]:
         if k in st["levels"]: continue
-        if time.time() - t0 > BUILD_SECONDS: break
+        if time.time() - t0 > BUILD_SECONDS or time_left() < SCAN_RESERVE: break
         try:
             st["levels"][k] = analyze(up_daily(k, today), today)
             fails.pop(k, None); streak = 0
@@ -342,15 +347,23 @@ def cdcx_candles(pair):
     r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": pair, "interval": "1d", "limit": HIST_DAYS}, timeout=30).json()
     return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
 
-def scan_crypto(now_utc, sent, lines):
+def scan_crypto(now_utc, sent, lines, resume=None):
+    """Returns the label to start from next run if the cycle deadline cut this one short, so coins
+    near the end of the list are not skipped run after run."""
     today = now_utc.date()
     jobs = []
     try: jobs += [(f"DELTA:{s}", s, delta_candles) for s in delta_universe()]
     except Exception as e: print("delta universe fail", e)
     try: jobs += [(f"CDCX:{p}", p, cdcx_candles) for p in coindcx_universe()]
     except Exception as e: print("coindcx universe fail", e)
+    labels = [j[0] for j in jobs]
+    if resume in labels:                             # start where the last, cut-short run stopped
+        i = labels.index(resume); jobs = jobs[i:] + jobs[:i]
     done = 0
-    for label, sym, fn in jobs:
+    for n, (label, sym, fn) in enumerate(jobs):
+        if time_left() < 5:
+            print(f"crypto: cycle deadline, {len(jobs) - n} left for the next run")
+            return label
         try:
             c = fn(sym)
             t = next((x for x in c if x[0] == today), None)
@@ -359,6 +372,7 @@ def scan_crypto(now_utc, sent, lines):
         except Exception as e: print("crypto fail", label, e)
         time.sleep(0.15)
     print(f"crypto scanned {done}/{len(jobs)}")
+    return None
 
 # ---------------- main ----------------
 CRYPTO_PREFIXES = ("DELTA:", "CDCX:")
@@ -413,7 +427,7 @@ def main(now=None):
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
-        scan_crypto(now.astimezone(UTC), crypto["sent"], lines)
+        crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"))
     print(f"alerts={len(lines)}")
     text = f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines) if lines else ""
     if text or outbox:

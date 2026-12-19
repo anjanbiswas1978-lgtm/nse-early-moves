@@ -3,8 +3,8 @@ and dispatch its own successor (see .github/workflows/hl-live.yml). The run no l
 which cron fired or when: GitHub cron is often hours late, so every run simply scans for a fixed span.
 
 Each cycle:
-  - hl_scanner.py scan (previous week/month levels, weekdays only)
-  - hl_current.py      (current week/month levels + crypto)
+  - hl_scanner.py scan (previous week/month levels, weekdays only) and hl_current.py
+    (current week/month levels + crypto), side by side, both told the cycle deadline
   - pulls the latest levels.json from origin, so a levels refresh is used mid-session
   - on weekdays, dispatches the time-critical workflows once per day (HL levels, early-moves),
     instead of relying on their own crons."""
@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
+CYCLE_RESERVE = 20      # each cycle's scripts must finish this many seconds before the next is due
 RUN_MINUTES = int(os.environ.get("RUN_MINUTES") or "330")
 PREV = os.environ.get("PREV_SCAN", "1") == "1"   # set PREV_SCAN=0 to mute the previous-candle scanner
 DISPATCH = os.environ.get("DISPATCH", "1") == "1"  # set DISPATCH=0 to stop starting other workflows
@@ -47,8 +48,26 @@ def budget(now):
     return BUDGET_FREE
 
 
-def run(*args, env=None):
-    return subprocess.run([sys.executable, *args], env={**os.environ, **(env or {})}).returncode
+def run_parallel(jobs, deadline):
+    """Run the scanners side by side (they write different state files and share the Upstox
+    limiter), each told the cycle deadline via CYCLE_DEADLINE so its optional work stops in time.
+    A script still running INTERVAL seconds past the deadline (a hung call) is stopped."""
+    procs = []
+    for name, args, env in jobs:
+        e = {**os.environ, **env, "CYCLE_DEADLINE": f"{deadline:.0f}", "PYTHONUNBUFFERED": "1"}
+        procs.append((name, subprocess.Popen([sys.executable, *args], env=e)))
+    hard = deadline + INTERVAL
+    for name, p in procs:
+        try:
+            rc = p.wait(timeout=max(1, hard - time.time()))
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait()
+            rc = "stopped: still running long after the cycle deadline"
+        print(f"{name} rc = {rc}", flush=True)
 
 
 def gh(*args):
@@ -148,9 +167,12 @@ def main():
         if os.environ.get("GITHUB_ACTIONS") == "true":
             refresh_levels()
         env = budget(now)
+        jobs = [("current scan", ["hl_current.py"], env)]
         if PREV and now.weekday() <= 4:              # weekends: only crypto runs (inside hl_current.py)
-            print("prev scan rc =", run("hl_scanner.py", "scan", env=env), flush=True)
-        print("current scan rc =", run("hl_current.py", env=env), flush=True)
+            jobs.insert(0, ("prev scan", ["hl_scanner.py", "scan"], env))
+        run_parallel(jobs, t0 + INTERVAL - CYCLE_RESERVE)
+        took = time.time() - t0
+        print(f"cycle took {took:.0f}s" + (" - OVER the interval" if took > INTERVAL else ""), flush=True)
         left = (end - dt.datetime.now(IST)).total_seconds()
         if left <= 0:
             break

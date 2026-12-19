@@ -53,6 +53,11 @@ RJ_SL_BUF = float(os.environ.get("RJ_SL_BUF", "0.10"))      # SL buffer beyond t
 RJ_POKE_PCT = float(os.environ.get("RJ_POKE_PCT", "1.0"))   # ignore levels the day's high/low pushed beyond by more than this %
 SCAN_BUDGET_SEC = float(os.environ.get("SCAN_BUDGET_SEC", "150"))  # max time spent on rejection checks per run
 RJ_MAX_CHECKS = int(os.environ.get("RJ_MAX_CHECKS", "80"))         # max rejection checks (API calls) per run
+CYCLE_DEADLINE = float(os.environ.get("CYCLE_DEADLINE") or 0)      # epoch set by hl_loop.py; 0 = none
+
+
+def time_left():
+    return CYCLE_DEADLINE - time.time() if CYCLE_DEADLINE else float("inf")
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
 FORCE = os.environ.get("FORCE", "0") == "1"
 
@@ -525,7 +530,7 @@ def scan_mode():
     pending.sort(key=lambda x: x[0])
     t0, checked = time.time(), 0
     for prox, k, lv, ltp, cands in pending:
-        if time.time() - t0 > SCAN_BUDGET_SEC or checked >= RJ_MAX_CHECKS:
+        if time.time() - t0 > SCAN_BUDGET_SEC or checked >= RJ_MAX_CHECKS or time_left() < 15:
             print(f"rejection budget reached after {checked} of {len(pending)} checks")
             break
         offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
