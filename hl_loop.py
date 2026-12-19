@@ -5,6 +5,7 @@ which cron fired or when: GitHub cron is often hours late, so every run simply s
 Each cycle:
   - hl_scanner.py scan (previous week/month levels, weekdays only) and hl_current.py
     (current week/month levels + crypto), side by side, both told the cycle deadline
+  - then paper.py: fills, manages and closes the paper trades the scanners just alerted
   - pulls the latest levels.json from origin, so a levels refresh is used mid-session
   - on weekdays, dispatches the time-critical workflows once per day (HL levels, early-moves),
     instead of relying on their own crons."""
@@ -14,6 +15,7 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
 CYCLE_RESERVE = 20      # each cycle's scripts must finish this many seconds before the next is due
+PAPER_SECONDS = 30      # kept at the end of each cycle for paper.py (after the scanners)
 # Capped here, not only in the workflow: a job-level env: value wins over one written to GITHUB_ENV,
 # so the workflow's own cap did not apply. 330 min + a last cycle (up to ~10 min if a script hangs)
 # + setup and the state save stays inside the job's 350-minute timeout.
@@ -101,7 +103,8 @@ done_today = set()
 
 
 CHECKPOINT_MIN = int(os.environ.get("CHECKPOINT_MIN") or "30")
-STATE_FILES = ["state.json", "state_cur.json"]      # small: alerts sent, crypto state, outbox
+STATE_FILES = ["state.json", "state_cur.json",      # small: alerts sent, crypto state, outbox
+               "paper.json", "paper_trades.csv"]     # paper trader: open positions, closed trades
 LEVELS_CACHE = "levels_cur.json"                     # ~1 MB on weekdays, rebuildable
 
 
@@ -187,7 +190,9 @@ def main():
         jobs = [("current scan", ["hl_current.py"], env)]
         if PREV and now.weekday() <= 4:              # weekends: only crypto runs (inside hl_current.py)
             jobs.insert(0, ("prev scan", ["hl_scanner.py", "scan"], env))
-        run_parallel(jobs, t0 + INTERVAL - CYCLE_RESERVE)
+        run_parallel(jobs, t0 + INTERVAL - CYCLE_RESERVE - PAPER_SECONDS)
+        if os.environ.get("PAPER", "1") == "1":     # after the scanners: trades from this cycle's alerts
+            run_parallel([("paper trader", ["paper.py"], env)], t0 + INTERVAL - CYCLE_RESERVE)
         took = time.time() - t0
         print(f"cycle took {took:.0f}s" + (" - OVER the interval" if took > INTERVAL else ""), flush=True)
         left = (end - dt.datetime.now(IST)).total_seconds()

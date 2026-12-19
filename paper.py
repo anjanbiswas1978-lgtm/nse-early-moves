@@ -1,0 +1,346 @@
+"""Paper trader for the HL scanners (hl_current.py, hl_scanner.py), run by hl_loop.py after each cycle.
+
+Which alerts become trades (firm ones only; NEAR / TOUCH "If >" alerts are not traded):
+  hl_current  BREAKOUT / BREAKDOWN  market entry at the alert price, or, when the alert says
+                                    "extended - wait retest", a limit order at the level
+              REJECTION             market entry at the alert price
+  hl_scanner  BREAK, REJECTION      market entry at the price when the alert is made (a REJECTION
+                                    alert's "Entry" is the close of a finished candle, already past)
+  SL / T1 / T2 are the alert's own. One position per instrument at a time (the first alert wins),
+  at most PAPER_MAX_OPEN positions and orders.
+
+Management (checked every cycle, ~5 min, against the highs and lows since the last check):
+  - T1: half the position is closed and the stop moves to the entry (break-even)
+  - T2: the rest is closed;  SL: whatever is left is closed (after T1 this exit is "T1+BE")
+  - if the stop and a target are both reached between two checks, the stop is assumed first
+  - end of session: NSE/BSE positions close at 15:20 IST, MCX at 23:25 IST, crypto at 05:25 IST
+    (the end of the crypto day the levels belong to); unfilled orders expire then
+  - results are in R (1R = entry-to-stop distance), net of PAPER_COST_PCT round-trip costs
+
+Files: paper_signals.jsonl (written by the scanners, emptied here), paper.json (open positions,
+orders, Telegram outbox), paper_trades.csv (every closed trade). Telegram: one message per cycle
+with fills and exits (PAPER_NOTIFY=0 mutes it), and a daily summary after 23:40 IST.
+Set PAPER=0 to switch the paper trader off."""
+import csv, fcntl, json, os, time, datetime as dt
+from zoneinfo import ZoneInfo
+
+IST, UTC = ZoneInfo("Asia/Kolkata"), dt.timezone.utc
+SIGNALS, BOOK, LOG = "paper_signals.jsonl", "paper.json", "paper_trades.csv"
+ENABLED = os.getenv("PAPER", "1") == "1"
+MAX_OPEN = int(os.getenv("PAPER_MAX_OPEN", "40"))
+COST_PCT = float(os.getenv("PAPER_COST_PCT", "0.05"))      # round trip, % of the entry price
+NOTIFY = os.getenv("PAPER_NOTIFY", "1") == "1"
+SUMMARY_AT = (23, 40)
+CLOSE = {"EQ": (15, 20), "MCX": (23, 25), "CRYPTO": (5, 25)}
+LATE_MIN = 10                     # no new trades in the last 10 minutes before the session close
+CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)
+FIELDS = ["id", "source", "name", "key", "side", "kind", "signal_ist", "fill_ist", "exit_ist",
+          "entry", "sl", "t1", "t2", "exit_price", "result", "r", "pct"]
+SRC = {"cur": "HL current", "prev": "HL prev"}
+
+
+def fmt(x):
+    return f"{x:,.6g}"
+
+
+# ---------------- called by the scanners ----------------
+def signal(src, key, name, side, entry, sl, t1, t2, kind, order="market", dh=None, dl=None):
+    """Record a trade the scanner just alerted. Never raises: a paper-trading problem must not stop alerts."""
+    try:
+        if not ENABLED or os.getenv("DRY_RUN") == "1":
+            return
+        d = 1 if side == "long" else -1
+        vals = [float(x) for x in (entry, sl, t1, t2)]
+        if not (d * (vals[0] - vals[1]) > 0 and d * (vals[3] - vals[2]) > 0 and d * (vals[2] - vals[0]) > 0):
+            return                                     # stop or targets on the wrong side: not a trade
+        rec = {"t": time.time(), "src": src, "key": key, "name": name, "side": side, "kind": kind,
+               "order": order, "entry": vals[0], "sl": vals[1], "t1": vals[2], "t2": vals[3],
+               "dh": dh, "dl": dl}
+        with open(SIGNALS, "a") as f:                  # both scanners append at the same time
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(json.dumps(rec) + "\n"); f.flush()
+            fcntl.flock(f, fcntl.LOCK_UN)
+    except Exception as e:
+        print("paper signal not recorded:", repr(e))
+
+
+# ---------------- helpers ----------------
+def venue(key):
+    if key.startswith(("DELTA:", "CDCX:")):
+        return "CRYPTO"
+    return "MCX" if key.startswith("MCX") else "EQ"
+
+
+def close_by(key, t):
+    """Epoch at which a trade signalled at epoch t is closed (or its order expires)."""
+    v, now = venue(key), dt.datetime.fromtimestamp(t, IST)
+    h, m = CLOSE[v]
+    c = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if v == "CRYPTO" and c <= now:
+        c += dt.timedelta(days=1)
+    return c.timestamp()
+
+
+def ist(t):
+    return dt.datetime.fromtimestamp(t, IST).strftime("%Y-%m-%d %H:%M") if t else ""
+
+
+def load_book():
+    try:
+        b = json.load(open(BOOK))
+    except Exception:
+        b = {}
+    b.setdefault("open", []); b.setdefault("seq", 0); b.setdefault("outbox", [])
+    b.setdefault("summary_date", ""); b.setdefault("skipped", {})
+    return b
+
+
+def take_signals():
+    if not os.path.exists(SIGNALS):
+        return []
+    with open(SIGNALS, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        lines = f.read().splitlines()
+        f.seek(0); f.truncate()
+        fcntl.flock(f, fcntl.LOCK_UN)
+    out = []
+    for l in lines:
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            print("paper: bad signal line skipped")
+    return out
+
+
+def log_rows(rows):
+    new = not os.path.exists(LOG) or os.path.getsize(LOG) == 0
+    with open(LOG, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        if new:
+            w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+# ---------------- the book ----------------
+def admit(book, s, events, now):
+    day = dt.datetime.fromtimestamp(s["t"], IST).date().isoformat()
+    def skip(why):                                     # per day: instruments not taken, by reason
+        n = book["skipped"].setdefault(day, {}).setdefault(why, [])
+        if s["name"] not in n:
+            n.append(s["name"])
+    if any(p["key"] == s["key"] for p in book["open"]):
+        return skip("already in a trade")
+    if len(book["open"]) >= MAX_OPEN:
+        return skip("max open reached")
+    cb = close_by(s["key"], s["t"])
+    if cb - s["t"] < LATE_MIN * 60 or now >= cb:
+        return skip("too close to the session end")
+    book["seq"] += 1
+    p = {"id": book["seq"], "src": s["src"], "key": s["key"], "name": s["name"], "side": s["side"],
+         "d": 1 if s["side"] == "long" else -1, "kind": s["kind"], "order": s["order"],
+         "entry": s["entry"], "sl0": s["sl"], "sl": s["sl"], "t1": s["t1"], "t2": s["t2"],
+         "t_sig": s["t"], "t_fill": None, "close_by": cb, "left": 1.0, "booked": [],
+         "lp": s["entry"], "dh": s.get("dh"), "dl": s.get("dl"), "ct": s["t"]}
+    word = "Long" if p["d"] == 1 else "Short"
+    if s["order"] == "market":
+        p["status"], p["t_fill"] = "open", s["t"]
+        events.append(f"▶ {word} {p['name']} @ {fmt(p['entry'])} · SL {fmt(p['sl'])} · T1 {fmt(p['t1'])} · T2 {fmt(p['t2'])}"
+                      f"  ({SRC[p['src']]} {p['kind']})")
+    else:
+        p["status"] = "pending"
+        events.append(f"⏳ {word} {p['name']} limit @ {fmt(p['entry'])} (retest) · SL {fmt(p['sl'])}"
+                      f"  ({SRC[p['src']]} {p['kind']})")
+    book["open"].append(p)
+
+
+def result_r(p):
+    risk = abs(p["entry"] - p["sl0"])
+    gross = sum(q * p["d"] * (px - p["entry"]) for q, px in p["booked"]) / risk
+    return gross - p["entry"] * COST_PCT / 100 / risk
+
+
+def close(p, px, why, now, events, rows):
+    if p["left"] > 0:
+        p["booked"].append((p["left"], px)); p["left"] = 0.0
+    r = result_r(p)
+    avg = sum(q * x for q, x in p["booked"])
+    icon = {"T2": "✅", "T1+BE": "☑️", "SL": "❌", "time": "⏱"}.get(why, "•")
+    events.append(f"{icon} {p['name']} {p['side']} closed ({why}) @ {fmt(px)} → {r:+.2f}R")
+    rows.append({"id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"], "side": p["side"],
+                 "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": ist(p["t_fill"]),
+                 "exit_ist": ist(now), "entry": round(p["entry"], 6), "sl": round(p["sl0"], 6),
+                 "t1": round(p["t1"], 6), "t2": round(p["t2"], 6), "exit_price": round(avg, 6), "result": why, "r": round(r, 3),
+                 "pct": round(r * abs(p["entry"] - p["sl0"]) / p["entry"] * 100, 3)})
+    p["status"] = "closed"
+
+
+def step(p, hi, lo, last, now, events, rows):
+    """Apply one check: hi/lo = highest/lowest price since the previous check, last = latest price."""
+    d = p["d"]
+    reach = lambda lvl: (hi >= lvl) if d == 1 else (lo <= lvl)         # favourable side
+    hit_stop = lambda lvl: (lo <= lvl) if d == 1 else (hi >= lvl)      # adverse side
+    if p["status"] == "pending":
+        if hit_stop(p["entry"]):                                         # limit at the level filled
+            p["status"], p["t_fill"] = "open", now
+            events.append(f"▶ {p['name']} {p['side']} retest filled @ {fmt(p['entry'])}")
+            if hit_stop(p["sl"]):                                        # and the stop, same interval
+                close(p, p["sl"], "SL", now, events, rows)
+            return
+        if now >= p["close_by"]:
+            events.append(f"⌛ {p['name']} {p['side']} retest order expired unfilled")
+            rows.append({"id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"],
+                         "side": p["side"], "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": "",
+                         "exit_ist": ist(now), "entry": p["entry"], "sl": p["sl0"], "t1": p["t1"], "t2": p["t2"],
+                         "exit_price": "", "result": "expired", "r": "", "pct": ""})
+            p["status"] = "closed"
+        return
+    if hit_stop(p["sl"]):
+        # a gap through the stop fills at the first price beyond it, not at the stop
+        px = min(p["sl"], hi) if d == 1 else max(p["sl"], lo)
+        close(p, px, "T1+BE" if p["left"] < 1.0 else "SL", now, events, rows)
+        return
+    if p["left"] == 1.0 and reach(p["t1"]):
+        p["booked"].append((0.5, p["t1"])); p["left"] = 0.5; p["sl"] = p["entry"]
+        events.append(f"🎯 {p['name']} {p['side']} T1 {fmt(p['t1'])}: half closed, stop to entry")
+    if reach(p["t2"]):
+        close(p, p["t2"], "T2", now, events, rows)
+        return
+    if now >= p["close_by"]:
+        close(p, last, "time", now, events, rows)
+
+
+# ---------------- prices ----------------
+def upstox_moves(ps):
+    """hi/lo since the last check: the price moved from the previous check's price to the latest one,
+    and a new day high/low means it was there too. A move through a level between two checks then
+    fills at the level; only a jump past it with nothing in between (a gap) fills worse."""
+    import hl_current
+    q = hl_current.quotes(sorted({p["key"] for p in ps}))
+    out = {}
+    for p in ps:
+        v = q.get(p["key"]) or {}
+        last, o = v.get("last_price"), v.get("ohlc") or {}
+        if not last:
+            continue
+        dh, dl = o.get("high") or last, o.get("low") or last
+        prev = p["lp"] if p.get("t_fill") and p["status"] == "open" else last
+        hi = max(last, prev, dh if p.get("dh") is not None and dh > p["dh"] else last)
+        lo = min(last, prev, dl if p.get("dl") is not None and dl < p["dl"] else last)
+        p["dh"], p["dl"] = dh, dl
+        out[p["id"]] = (hi, lo, last)
+    return out
+
+
+def crypto_moves(p):
+    """Exact hi/lo from 1-minute candles that started at or after the last check."""
+    import requests, hl_current
+    since = int(p["ct"]) // 60 * 60
+    now = int(time.time())
+    if p["key"].startswith("DELTA:"):
+        r = requests.get(f"{hl_current.DELTA}/v2/history/candles", timeout=20, params={
+            "symbol": p["key"][6:], "resolution": "1m", "start": since, "end": now}).json()["result"]
+        c = [(int(x["time"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r]
+    else:
+        n = min(1000, (now - since) // 60 + 2)
+        r = requests.get(f"{hl_current.CDCX_PUB}/market_data/candles", timeout=20,
+                         params={"pair": p["key"][5:], "interval": "1m", "limit": n}).json()
+        c = [(int(x["time"]) // 1000, float(x["high"]), float(x["low"]), float(x["close"])) for x in r]
+    c = sorted(x for x in c if x[0] >= since)
+    if not c:
+        return None
+    p["ct"] = c[-1][0]                     # the last candle is still forming: read it again next time
+    return max(x[1] for x in c), min(x[2] for x in c), c[-1][3]
+
+
+# ---------------- summary ----------------
+def summary(book, day):
+    rows = []
+    if os.path.exists(LOG):
+        rows = [r for r in csv.DictReader(open(LOG)) if r["result"] != "expired"]
+    today = [r for r in rows if r["exit_ist"].startswith(day)]
+    tot = lambda rs: sum(float(r["r"]) for r in rs)
+    lines = [f"📒 Paper trading summary {day}"]
+    if today:
+        w = sum(float(r["r"]) > 0.05 for r in today); l = sum(float(r["r"]) < -0.05 for r in today)
+        lines.append(f"Closed {len(today)}: {w} won, {l} lost, {len(today) - w - l} flat · net {tot(today):+.2f}R")
+        for s in SRC.values():
+            rs = [r for r in today if r["source"] == s]
+            if rs:
+                lines.append(f"  {s}: {len(rs)} trades, {tot(rs):+.2f}R")
+        best = max(today, key=lambda r: float(r["r"])); worst = min(today, key=lambda r: float(r["r"]))
+        lines.append(f"  best {best['name']} {float(best['r']):+.2f}R · worst {worst['name']} {float(worst['r']):+.2f}R")
+    else:
+        lines.append("No trades closed today.")
+    sk = book["skipped"].get(day) or {}
+    if sk:
+        lines.append("Not taken: " + ", ".join(f"{len(n)} {why}" for why, n in sk.items()))
+    op = [p for p in book["open"] if p["status"] != "closed"]
+    if op:
+        lines.append(f"Still open: {len(op)} (" + ", ".join(p["name"] for p in op[:8]) + (" …" if len(op) > 8 else "") + ")")
+    if rows:
+        w = sum(float(r["r"]) > 0.05 for r in rows)
+        lines.append(f"Since start: {len(rows)} trades, win rate {w / len(rows) * 100:.0f}%, net {tot(rows):+.2f}R")
+    return "\n".join(lines)
+
+
+# ---------------- main ----------------
+def main():
+    if not ENABLED:
+        return
+    import hl_current
+    now = time.time()
+    book, events, rows = load_book(), [], []
+    for s in sorted(take_signals(), key=lambda s: s["t"]):
+        admit(book, s, events, now)
+    live = [p for p in book["open"] if p["status"] != "closed"]
+    eq = [p for p in live if venue(p["key"]) != "CRYPTO"]
+    moves = {}
+    if eq:
+        try:
+            moves.update(upstox_moves(eq))
+        except Exception as e:
+            print("paper: Upstox prices failed:", repr(e))
+    for p in live:
+        if venue(p["key"]) != "CRYPTO":
+            continue
+        if CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 5:
+            print("paper: cycle deadline, crypto prices left for the next run"); break
+        try:
+            m = crypto_moves(p)
+            if m:
+                moves[p["id"]] = m
+        except Exception as e:
+            print("paper: price failed", p["key"], repr(e))
+    now = time.time()
+    for p in live:
+        if p["id"] in moves:
+            hi, lo, last = moves[p["id"]]
+            p["lp"] = last
+            step(p, hi, lo, last, now, events, rows)
+        elif now >= p["close_by"] + 1800:            # no price for 30 min after the close: use the last known
+            step(p, p["lp"], p["lp"], p["lp"], now, events, rows)
+    book["open"] = [p for p in book["open"] if p["status"] != "closed"]
+    if rows:
+        log_rows(rows)
+    texts = []
+    if events and NOTIFY:
+        texts.append(f"📒 Paper trades {dt.datetime.now(IST):%d-%b %H:%M}\n\n" + "\n".join(events))
+    n = dt.datetime.now(IST)
+    if (n.hour, n.minute) >= SUMMARY_AT and book["summary_date"] != str(n.date()):
+        texts.append(summary(book, str(n.date())))
+        book["summary_date"] = str(n.date())
+        book["skipped"] = {k: v for k, v in book["skipped"].items() if k >= str(n.date() - dt.timedelta(days=7))}
+    print(f"paper: {len(events)} events, {len(rows)} closed, {len(book['open'])} open/pending")
+    if texts or book["outbox"]:
+        try:
+            hl_current.send("\n\n".join(texts), book["outbox"])
+        except Exception as e:
+            print("paper: send failed:", repr(e))
+    with open(BOOK + ".tmp", "w") as f:
+        json.dump(book, f)
+    os.replace(BOOK + ".tmp", BOOK)
+
+
+if __name__ == "__main__":
+    main()

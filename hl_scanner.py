@@ -31,6 +31,7 @@ from urllib.parse import quote
 import requests
 
 import market_day
+import paper
 import upstox_rl
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -590,6 +591,8 @@ def scan_mode():
     alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
     lines = [f"📊 Week/Month H-L scan  {n:%d-%b %H:%M} IST"]
     for k, lv, ltp, hits, rj in alerts:
+        oh = (quotes.get(k) or {}).get("ohlc") or {}
+        dh, dl = oh.get("high") or ltp, oh.get("low") or ltp
         tag = ("F&O·" if lv.get("fno") else "") + lv.get("seg", "")
         lines.append(f"\n{lv['sym']} [{tag}]  ₹{fmt(ltp)}")
         for name, side, st in hits:
@@ -607,6 +610,8 @@ def scan_mode():
                     t1, t2 = ltp - risk, ltp - 2 * risk
                 if risk > 0:
                     lines.append(f"    SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
+                    paper.signal("prev", k, lv["sym"], "long" if side == "H" else "short", ltp, sl, t1, t2,
+                                 f"BREAK {LEVEL_NAMES[name]}", "market", dh, dl)
         for name, side, start, b, wick in rj:
             lvl = lv[name]
             o_, h_, l_, c_ = b
@@ -624,6 +629,10 @@ def scan_mode():
                          f"{fmt(lvl)} - {label}, wick {wick * 100:.0f}%")
             if risk > 0:
                 lines.append(f"    Entry {fmt(c_)} | SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
+                # paper fill at the price now (the candle close is already past); the stop and targets
+                # stay where the alert puts them, so a fill already past T1 or the stop is not taken
+                paper.signal("prev", k, lv["sym"], "short" if side == "H" else "long", ltp, sl, t1, t2,
+                             f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl)
     tg("\n".join(lines))
     save_json(STATE_FILE, state)
 
