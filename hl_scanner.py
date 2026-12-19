@@ -16,7 +16,7 @@ Alert states per level (highest state wins, each state alerts once per day):
              original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
 Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-Optional env: HL_SCAN_VERBOSE (1 = Telegram status messages for a hand-run scan), NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
+Optional env: MIN_PRICE (20, cash stocks below it are left out; 0 = off), HL_SCAN_VERBOSE (1 = Telegram status messages for a hand-run scan), NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
               INCLUDE_MCX (1), MCX_ROLL_DAYS (2), RJ_ENABLE (1), RJ_TF (15), RJ_WICK (0.5), RJ_SL_BUF (0.10), MAX_MINUTES (50), FORCE (1 = ignore market hours)
 """
 import gzip
@@ -43,6 +43,7 @@ NEAR_PCT = float(os.environ.get("NEAR_PCT", "0.30"))
 TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
 BREAK_BUF_PCT = float(os.environ.get("BREAK_BUF_PCT", "0.10"))  # price must clear the level by this %
 SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
+MIN_PRICE = float(os.environ.get("MIN_PRICE", "20"))   # cash stocks below this price are left out (as hl_current)
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
 MCX_ROLL_DAYS = int(os.environ.get("MCX_ROLL_DAYS", "2"))  # switch to next contract this many days before expiry
@@ -254,6 +255,29 @@ def compute_levels(key):
             "wk": f"{cur_wk[0]}-{cur_wk[1]}", "mo": f"{cur_mo[0]}-{cur_mo[1]}"}
 
 
+def price_filtered(meta):
+    """MIN_PRICE applies to cash stocks only: F&O stocks, indices and MCX are always kept."""
+    return meta.get("seg") in ("NSE", "BSE") and not meta.get("fno")
+
+
+def apply_min_price(uni):
+    """Leave out cash stocks whose last price is below MIN_PRICE. One quote sweep (~40 calls).
+    Only a known low price removes a stock: a missing quote never does."""
+    if MIN_PRICE <= 0:
+        return uni
+    cash = [k for k, v in uni.items() if price_filtered(v)]
+    try:
+        q = fetch_quotes(cash)
+    except PermissionError as e:
+        tg(f"⚠️ HL scanner levels job: {e}")
+        raise
+    low = {k for k in cash if isinstance((q.get(k) or {}).get("last_price"), (int, float))
+           and q[k]["last_price"] < MIN_PRICE}
+    print(f"min price {MIN_PRICE:g}: {len(low)} of {len(cash)} cash stocks left out "
+          f"({len(cash) - len(q)} without a quote kept)")
+    return {k: v for k, v in uni.items() if k not in low}
+
+
 def shared_levels(today):
     """Levels hl_current.py built today (state_cur.json, written by HL live) from the same daily
     candles: its PWH/PWL/PMH/PML are exactly this scanner's pwh/pwl/pmh/pml, so they are reused
@@ -276,7 +300,7 @@ def levels_mode():
     today = now_ist().date()
     cur_wk = "%d-%d" % today.isocalendar()[:2]
     cur_mo = f"{today.year}-{today.month}"
-    uni = build_universe()
+    uni = apply_min_price(build_universe())
     store = load_json(LEVELS_FILE, {"items": {}})
     items = store["items"]
     # drop instruments no longer in the universe
@@ -495,6 +519,8 @@ def scan_mode():
         ohlc = q.get("ohlc") or {}
         hi, lo = ohlc.get("high") or ltp, ohlc.get("low") or ltp
         if not ltp:
+            continue
+        if ltp < MIN_PRICE and price_filtered(lv):     # fell below MIN_PRICE since the levels were built
             continue
         nc = q.get("net_change")
         pc = ltp - nc if nc is not None else None   # previous close
