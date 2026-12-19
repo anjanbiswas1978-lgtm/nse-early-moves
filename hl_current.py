@@ -15,6 +15,7 @@ Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural l
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
 import upstox_rl
+import market_day
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -299,6 +300,12 @@ def main(now=None):
                 print(f"universe: {len(order)} instruments ({len(cash)} cash after price filter)")
             build_levels(st, today)
             keys = [k for k in st["order"] if is_open(k, now) and (st["levels"].get(k) or {}).get("lv")]
+            if keys:                                  # exchange holidays: see market_day.py
+                seg = lambda k: "MCX" if "MCX" in k else "EQ"
+                mcx = [(k, st["labels"].get(k)) for k in keys if seg(k) == "MCX"]
+                traded = {"EQ": any(seg(k) == "EQ" for k in keys) and market_day.traded_today("EQ", now),
+                          "MCX": bool(mcx) and market_day.traded_today("MCX", now, market_day.mcx_refs(mcx))}
+                keys = [k for k in keys if traded[seg(k)]]
             q = quotes(keys) if keys else {}
             for k in keys:
                 v = q.get(k) or {}

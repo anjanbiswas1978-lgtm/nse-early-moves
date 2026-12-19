@@ -30,6 +30,7 @@ from urllib.parse import quote
 
 import requests
 
+import market_day
 import upstox_rl
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -402,6 +403,21 @@ def scan_mode():
         if MANUAL:
             tg("HL scan manual run: no levels ready for the open segments. Run HL levels first.")
         return
+    if not FORCE:
+        # exchange holidays: quotes still show the previous session, so skip segments that have
+        # not traded today (checked on a reference instrument, see market_day.py)
+        open_seg = {}
+        if equity_open and any(v.get("seg") != "MCX" for v in items.values()):
+            open_seg["EQ"] = market_day.traded_today("EQ", n)
+        mcx = [(k, v.get("sym")) for k, v in items.items() if v.get("seg") == "MCX"]
+        if mcx_open and mcx:
+            open_seg["MCX"] = market_day.traded_today("MCX", n, market_day.mcx_refs(mcx))
+        items = {k: v for k, v in items.items() if open_seg.get("MCX" if v.get("seg") == "MCX" else "EQ")}
+        if not items:
+            print("no segment has traded today (holiday or not open yet)")
+            if MANUAL:
+                tg("HL scan manual run OK - no trades today in the open segments (exchange holiday?).")
+            return
 
     state = load_json(STATE_FILE, {})
     if state.get("date") != str(today):
