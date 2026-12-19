@@ -1,26 +1,119 @@
-"""Runs the scanners every 5 minutes until END_IST (HH:MM, IST):
-hl_scanner.py scan (previous week/month) and hl_current.py (current week/month)."""
-import os, subprocess, sys, time, datetime as dt
+"""Runs the scanners every 5 minutes for RUN_MINUTES, then exits so the workflow can save state
+and dispatch its own successor (see .github/workflows/hl-live.yml). The run no longer depends on
+which cron fired or when: GitHub cron is often hours late, so every run simply scans for a fixed span.
+
+Each cycle:
+  - hl_scanner.py scan (previous week/month levels, weekdays only)
+  - hl_current.py      (current week/month levels + crypto)
+  - pulls the latest levels.json from origin, so a levels refresh is used mid-session
+  - on weekdays, dispatches the time-critical workflows once per day (HL levels, early-moves),
+    instead of relying on their own crons."""
+import os, json, subprocess, sys, time, datetime as dt
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
-hh, mm = map(int, os.environ.get("END_IST", "14:00").split(":"))
-now = dt.datetime.now(IST)
-end = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-if end <= now: end += dt.timedelta(days=1)          # overnight sessions end on the next calendar day
+RUN_MINUTES = int(os.environ.get("RUN_MINUTES") or "330")
+PREV = os.environ.get("PREV_SCAN", "1") == "1"   # set PREV_SCAN=0 to mute the previous-candle scanner
+DISPATCH = os.environ.get("DISPATCH", "1") == "1"  # set DISPATCH=0 to stop starting other workflows
+
+# workflow file, inputs, IST window (start, end) in which it is started once per weekday
+DAILY = [
+    ("hl-levels.yml", {}, (6, 30), (8, 0)),
+    ("scan.yml", {"session": "MCX"}, (8, 40), (10, 0)),
+    ("scan.yml", {"session": "EQ"}, (8, 40), (10, 15)),
+]
+
 
 def run(*args):
     return subprocess.run([sys.executable, *args]).returncode
 
-PREV = os.environ.get("PREV_SCAN", "1") == "1"   # set PREV_SCAN=0 to mute the previous-candle scanner
 
-n = 0
-while dt.datetime.now(IST) < end:
-    t0 = time.time(); n += 1
-    print(f"--- scan #{n} at {dt.datetime.now(IST):%H:%M:%S} IST", flush=True)
-    if PREV and dt.datetime.now(IST).weekday() <= 4:   # weekends: only crypto runs (inside hl_current.py)
-        print("prev scan rc =", run("hl_scanner.py", "scan"), flush=True)
-    print("current scan rc =", run("hl_current.py"), flush=True)
-    time.sleep(max(5, INTERVAL - (time.time() - t0)))
-print("session finished after", n, "scans")
+def gh(*args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:3])}: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def already_started(wf, inputs, today):
+    """True if this workflow (for this session input) already has a run created today (IST)."""
+    runs = json.loads(gh("run", "list", "--workflow", wf, "--limit", "20",
+                         "--json", "createdAt,displayTitle,event,databaseId"))
+    for r in runs:
+        created = dt.datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")).astimezone(IST)
+        if created.date() != today:
+            continue
+        if not inputs:
+            return True
+        # the run title carries the session (see run-name in scan.yml)
+        if all(str(v) in r.get("displayTitle", "") for v in inputs.values()):
+            return True
+    return False
+
+
+done_today = set()
+
+
+def dispatch_daily(now):
+    if not DISPATCH or now.weekday() > 4:
+        return
+    t = (now.hour, now.minute)
+    for wf, inputs, start, end in DAILY:
+        key = (now.date(), wf, tuple(sorted(inputs.items())))
+        if key in done_today or not (start <= t < end):
+            continue
+        try:
+            if not already_started(wf, inputs, now.date()):
+                args = ["workflow", "run", wf, "--ref", os.environ.get("GITHUB_REF_NAME", "main")]
+                for k, v in inputs.items():
+                    args += ["-f", f"{k}={v}"]
+                gh(*args)
+                print(f"dispatched {wf} {inputs}", flush=True)
+            done_today.add(key)
+        except Exception as e:                          # retried next cycle
+            print("dispatch failed:", wf, inputs, e, flush=True)
+
+
+def refresh_levels():
+    """Bring in levels.json committed by HL levels while this run is going (working tree only,
+    so the state commit at the end never includes it)."""
+    try:
+        subprocess.run(["git", "fetch", "-q", "--depth=1", "origin", os.environ.get("GITHUB_REF_NAME", "main")],
+                       check=True, timeout=60)
+        blob = subprocess.run(["git", "show", "FETCH_HEAD:levels.json"], check=True,
+                              capture_output=True, timeout=60).stdout
+        json.loads(blob)                                # never replace with a broken file
+        with open("levels.json", "rb") as f:
+            if f.read() == blob:
+                return
+        with open("levels.json", "wb") as f:
+            f.write(blob)
+        print("levels.json updated from origin", flush=True)
+    except Exception as e:
+        print("levels refresh skipped:", e, flush=True)
+
+
+def main():
+    end = dt.datetime.now(IST) + dt.timedelta(minutes=RUN_MINUTES)
+    print(f"scanning until {end:%d-%b %H:%M} IST", flush=True)
+    n = 0
+    while dt.datetime.now(IST) < end:
+        t0 = time.time(); n += 1
+        now = dt.datetime.now(IST)
+        print(f"--- scan #{n} at {now:%H:%M:%S} IST", flush=True)
+        dispatch_daily(now)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            refresh_levels()
+        if PREV and now.weekday() <= 4:              # weekends: only crypto runs (inside hl_current.py)
+            print("prev scan rc =", run("hl_scanner.py", "scan"), flush=True)
+        print("current scan rc =", run("hl_current.py"), flush=True)
+        left = (end - dt.datetime.now(IST)).total_seconds()
+        if left <= 0:
+            break
+        time.sleep(min(left, max(5, INTERVAL - (time.time() - t0))))
+    print("session finished after", n, "scans")
+
+
+if __name__ == "__main__":
+    main()

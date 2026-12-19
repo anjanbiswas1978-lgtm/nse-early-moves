@@ -1,16 +1,17 @@
 name: HL live
+# Runs 24x7 as a chain: each run scans for RUN_MINUTES, saves state, then dispatches the next run.
+# (A workflow_dispatch made with the job's own GITHUB_TOKEN does start a new run.)
+# GitHub cron is often hours late, so it is only a watchdog: if the chain is alive, the cron run waits
+# in the concurrency queue and is replaced by the chain's next run; if the chain died, it restarts it.
+# To stop the chain: set the repository variable HL_CHAIN to "off" (Settings > Variables > Actions).
 on:
-  schedule:                  # 24x7 so crypto (Delta, CoinDCX) is covered; Upstox parts self-limit to market hours
-    - cron: "20 3 * * *"     # 08:50 IST -> 14:00
-    - cron: "20 8 * * *"     # 13:50 IST -> 19:00
-    - cron: "20 13 * * *"    # 18:50 IST -> 23:30
-    - cron: "50 17 * * *"    # 23:20 IST -> 05:00
-    - cron: "20 23 * * *"    # 04:50 IST -> 08:50
+  schedule:
+    - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
-      end_ist:
-        description: "End time IST (HH:MM)"
-        default: "14:00"
+      minutes:
+        description: "Scan for this many minutes before handing over (max ~335)"
+        default: "330"
 
 concurrency:
   group: hl-live
@@ -18,35 +19,39 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   live:
+    if: ${{ vars.HL_CHAIN != 'off' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 350
     env:
       UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GH_TOKEN: ${{ github.token }}
+      RUN_MINUTES: ${{ github.event.inputs.minutes || '330' }}
     steps:
+      - run: echo "STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # branch tip now, not the commit from when this run was queued
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
-      - name: Pick session end time
+      - name: Check inputs
         run: |
-          if [ -n "${{ github.event.inputs.end_ist }}" ]; then E="${{ github.event.inputs.end_ist }}";
-          elif [ "${{ github.event.schedule }}" = "20 3 * * *" ]; then E="14:00";
-          elif [ "${{ github.event.schedule }}" = "20 8 * * *" ]; then E="19:00";
-          elif [ "${{ github.event.schedule }}" = "20 13 * * *" ]; then E="23:30";
-          elif [ "${{ github.event.schedule }}" = "50 17 * * *" ]; then E="05:00";
-          else E="08:50"; fi
-          echo "END_IST=$E" >> $GITHUB_ENV
+          case "$RUN_MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1;; esac
+          if [ "$RUN_MINUTES" -gt 335 ]; then echo "RUN_MINUTES=335" >> "$GITHUB_ENV"; fi
       - name: Telegram heartbeat
         run: |
           curl -s -o /dev/null -w "telegram http %{http_code}\n" \
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="${TELEGRAM_CHAT_ID}" -d text="HL live started, scanning till ${END_IST} IST"
+            -d chat_id="${TELEGRAM_CHAT_ID}" \
+            -d text="HL live started ($GITHUB_EVENT_NAME), scanning for ${RUN_MINUTES} min"
       - name: Scan loop
         run: python hl_loop.py
       - name: Save state
@@ -54,8 +59,24 @@ jobs:
         run: |
           git config user.name "HL-bot"
           git config user.email "hl-bot@users.noreply.github.com"
-          git add state.json levels.json state_cur.json 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "state [skip ci]"
-            git pull --rebase --autostash && git push
+          git add state.json state_cur.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -q -m "state [skip ci]"
+          for i in 1 2 3 4; do
+            # on a conflict keep this run's state files (-X theirs = the commit being replayed)
+            git pull -q --rebase -X theirs --autostash && git push -q && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          echo "state push failed"; exit 1
+      - name: Start next run
+        # not when cancelled by hand; not after a short run (a run failing in a loop would
+        # otherwise restart itself every minute - the watchdog cron retries those instead)
+        if: ${{ !cancelled() }}
+        run: |
+          ran=$(( $(date +%s) - STARTED_AT ))
+          if [ "$ran" -lt 1800 ]; then
+            echo "run lasted only ${ran}s, not chaining; the watchdog cron will retry"; exit 0
           fi
+          gh workflow run hl-live.yml --ref "${GITHUB_REF_NAME}"
+          echo "next run dispatched"

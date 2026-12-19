@@ -1,8 +1,8 @@
 name: early-moves
+# Started on weekdays around 08:40 IST by the HL live loop (hl_loop.py). Its own cron fired hours
+# late (13:00-21:00 IST), after the 10:30 stop time, so it was removed.
+run-name: early-moves ${{ inputs.session || 'EQ' }}
 on:
-  schedule:
-    - cron: "20 3 * * 1-5"
-    - cron: "15 3 * * 1-5"
   workflow_dispatch:
     inputs:
       session:
@@ -15,7 +15,7 @@ on:
         description: "Stop time IST, HH:MM"
         default: "10:30"
 concurrency:
-  group: early-moves-${{ github.event.schedule || github.event.inputs.session }}
+  group: early-moves-${{ inputs.session || 'EQ' }}
   cancel-in-progress: false
 jobs:
   scan:
@@ -33,7 +33,7 @@ jobs:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SESSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.session || (github.event.schedule == '15 3 * * 1-5' && 'MCX' || 'EQ') }}
+          SESSION: ${{ inputs.session || 'EQ' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
           END_HHMM: ${{ github.event.inputs.end_hhmm || '10:30' }}
         run: python scanner.py

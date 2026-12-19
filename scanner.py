@@ -406,6 +406,10 @@ def main():
         status("Scanner: weekend, nothing to do"); return
     start = dt.datetime.combine(today, dt.time(*START), IST)
     end = dt.datetime.combine(today, dt.time(*END), IST)
+    if now > end:
+        log(f"started {now:%H:%M} IST, after stop time {end:%H:%M}; nothing to do"); return
+    if now < start - dt.timedelta(minutes=45):        # don't sit on a runner for hours waiting
+        log(f"started {now:%H:%M} IST, too early for {start:%H:%M}; nothing to do"); return
     status(f"▶️ Scanner started: {SESSION}, {len(uni)} instruments, stop {end:%H:%M} IST, dry_run={int(DRY_RUN)}")
     first = True
     while True:

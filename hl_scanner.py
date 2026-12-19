@@ -10,12 +10,13 @@ Levels = high/low of the LAST COMPLETED weekly and monthly candle.
 Alert states per level (highest state wins, each state alerts once per day):
   NEAR   : price within NEAR_PCT of the level (not yet there)
   TOUCH  : day's high/low reached within TOUCH_PCT of the level, price not beyond it
-  BREAK  : price beyond the level
+  BREAK  : price beyond the level by > BREAK_BUF_PCT, crossed TODAY (previous close was inside it).
+           Levels the previous close was already beyond are old news and are skipped.
   REJECTION: a completed RJ_TF-minute candle reaches the level (or pokes past it), closes back on the
              original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
 Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), SL_PCT (0.60), INCLUDE_BSE (1),
+Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
               INCLUDE_MCX (1), MCX_ROLL_DAYS (2), RJ_ENABLE (1), RJ_TF (15), RJ_WICK (0.5), RJ_SL_BUF (0.10), MAX_MINUTES (50), FORCE (1 = ignore market hours)
 """
 import gzip
@@ -37,6 +38,7 @@ HDR = {"Accept": "application/json", "Authorization": f"Bearer {TOKEN}"}
 
 NEAR_PCT = float(os.environ.get("NEAR_PCT", "0.30"))
 TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
+BREAK_BUF_PCT = float(os.environ.get("BREAK_BUF_PCT", "0.10"))  # price must clear the level by this %
 SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
@@ -70,12 +72,18 @@ def tg(text):
         return
     for i in range(0, len(text), 3800):
         chunk = text[i:i + 3800]
-        try:
-            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                              data={"chat_id": chat, "text": chunk}, timeout=20)
-            print("telegram", r.status_code, r.text[:200])
-        except Exception as e:  # noqa
-            print("telegram error", e)
+        for attempt in range(3):
+            try:
+                r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                                  data={"chat_id": chat, "text": chunk}, timeout=20)
+                print("telegram", r.status_code, r.text[:200])
+                if r.status_code != 429:
+                    break
+                wait = (r.json().get("parameters") or {}).get("retry_after", 5)
+                time.sleep(min(float(wait) + 1, 60))
+            except Exception as e:  # noqa
+                print("telegram error", e)
+                break
 
 
 def load_json(path, default):
@@ -240,17 +248,21 @@ def levels_mode():
 
 
 # ----------------------------------------------------------------- scan
-def classify(ltp, hi, lo, level, side):
-    """side 'H' = resistance (prev high), 'L' = support (prev low)."""
+def classify(ltp, hi, lo, level, side, pc=None):
+    """side 'H' = resistance (prev high), 'L' = support (prev low). pc = previous close (None = unknown)."""
     if side == "H":
-        if ltp > level:
+        if pc is not None and pc > level:          # broken on an earlier day: not news today
+            return None
+        if ltp > level * (1 + BREAK_BUF_PCT / 100):
             return "BREAK"
         if hi >= level * (1 - TOUCH_PCT / 100):
             return "TOUCH"
         if ltp >= level * (1 - NEAR_PCT / 100):
             return "NEAR"
     else:
-        if ltp < level:
+        if pc is not None and pc < level:
+            return None
+        if ltp < level * (1 - BREAK_BUF_PCT / 100):
             return "BREAK"
         if lo <= level * (1 + TOUCH_PCT / 100):
             return "TOUCH"
@@ -374,10 +386,12 @@ def scan_mode():
         hi, lo = ohlc.get("high") or ltp, ohlc.get("low") or ltp
         if not ltp:
             continue
+        nc = q.get("net_change")
+        pc = ltp - nc if nc is not None else None   # previous close
         hits = []
         for name in ("pwh", "pwl", "pmh", "pml"):
             side = "H" if name.endswith("h") else "L"
-            st = classify(ltp, hi, lo, lv[name], side)
+            st = classify(ltp, hi, lo, lv[name], side, pc)
             if not st:
                 continue
             sk = f"{k}|{name}"
