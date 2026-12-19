@@ -10,12 +10,13 @@ Levels = high/low of the LAST COMPLETED weekly and monthly candle.
 Alert states per level (highest state wins, each state alerts once per day):
   NEAR   : price within NEAR_PCT of the level (not yet there)
   TOUCH  : day's high/low reached within TOUCH_PCT of the level, price not beyond it
-  BREAK  : price beyond the level
+  BREAK  : price beyond the level by > BREAK_BUF_PCT, crossed TODAY (previous close was inside it).
+           Levels the previous close was already beyond are old news and are skipped.
   REJECTION: a completed RJ_TF-minute candle reaches the level (or pokes past it), closes back on the
              original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
 Env: UPSTOX_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-Optional env: NEAR_PCT (0.30), TOUCH_PCT (0.05), SL_PCT (0.60), INCLUDE_BSE (1),
+Optional env: MIN_PRICE (20, cash stocks below it are left out; 0 = off), HL_SCAN_VERBOSE (1 = Telegram status messages for a hand-run scan), NEAR_PCT (0.30), TOUCH_PCT (0.05), BREAK_BUF_PCT (0.10), SL_PCT (0.60), INCLUDE_BSE (1),
               INCLUDE_MCX (1), MCX_ROLL_DAYS (2), RJ_ENABLE (1), RJ_TF (15), RJ_WICK (0.5), RJ_SL_BUF (0.10), MAX_MINUTES (50), FORCE (1 = ignore market hours)
 """
 import gzip
@@ -29,6 +30,9 @@ from urllib.parse import quote
 
 import requests
 
+import market_day
+import upstox_rl
+
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 API = "https://api.upstox.com/v2"
 INSTR_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
@@ -37,7 +41,9 @@ HDR = {"Accept": "application/json", "Authorization": f"Bearer {TOKEN}"}
 
 NEAR_PCT = float(os.environ.get("NEAR_PCT", "0.30"))
 TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
+BREAK_BUF_PCT = float(os.environ.get("BREAK_BUF_PCT", "0.10"))  # price must clear the level by this %
 SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
+MIN_PRICE = float(os.environ.get("MIN_PRICE", "20"))   # cash stocks below this price are left out (as hl_current)
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
 MCX_ROLL_DAYS = int(os.environ.get("MCX_ROLL_DAYS", "2"))  # switch to next contract this many days before expiry
@@ -47,6 +53,12 @@ RJ_WICK = float(os.environ.get("RJ_WICK", "0.5"))           # min wick as share 
 RJ_SL_BUF = float(os.environ.get("RJ_SL_BUF", "0.10"))      # SL buffer beyond the rejection candle, %
 RJ_POKE_PCT = float(os.environ.get("RJ_POKE_PCT", "1.0"))   # ignore levels the day's high/low pushed beyond by more than this %
 SCAN_BUDGET_SEC = float(os.environ.get("SCAN_BUDGET_SEC", "150"))  # max time spent on rejection checks per run
+RJ_MAX_CHECKS = int(os.environ.get("RJ_MAX_CHECKS", "80"))         # max rejection checks (API calls) per run
+CYCLE_DEADLINE = float(os.environ.get("CYCLE_DEADLINE") or 0)      # epoch set by hl_loop.py; 0 = none
+
+
+def time_left():
+    return CYCLE_DEADLINE - time.time() if CYCLE_DEADLINE else float("inf")
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
 FORCE = os.environ.get("FORCE", "0") == "1"
 
@@ -70,12 +82,18 @@ def tg(text):
         return
     for i in range(0, len(text), 3800):
         chunk = text[i:i + 3800]
-        try:
-            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                              data={"chat_id": chat, "text": chunk}, timeout=20)
-            print("telegram", r.status_code, r.text[:200])
-        except Exception as e:  # noqa
-            print("telegram error", e)
+        for attempt in range(3):
+            try:
+                r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                                  data={"chat_id": chat, "text": chunk}, timeout=20)
+                print("telegram", r.status_code, r.text[:200])
+                if r.status_code != 429:
+                    break
+                wait = (r.json().get("parameters") or {}).get("retry_after", 5)
+                time.sleep(min(float(wait) + 1, 60))
+            except Exception as e:  # noqa
+                print("telegram error", e)
+                break
 
 
 def load_json(path, default):
@@ -87,15 +105,30 @@ def load_json(path, default):
 
 
 def save_json(path, obj):
-    with open(path, "w") as f:
+    """Write to a temp file, then rename: a job killed mid-write never leaves a half-written file
+    (which the always-run commit step would otherwise commit)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(obj, f, separators=(",", ":"))
+    os.replace(tmp, path)
 
 
 def get(url, params=None, retries=4):
+    """Upstox GET. Retries 429s and network errors (timeouts, resets); returns the last response,
+    or None if every attempt failed at the network level. Raises PermissionError on 401/403."""
+    r = None
     for attempt in range(retries):
-        r = requests.get(url, headers=HDR, params=params, timeout=30)
+        upstox_rl.acquire()
+        try:
+            r = requests.get(url, headers=HDR, params=params, timeout=30)
+        except requests.RequestException as e:
+            print(f"network error ({type(e).__name__}), attempt {attempt + 1}/{retries}: {url[:90]}")
+            r = None
+            time.sleep(3 * (attempt + 1))
+            continue
         if r.status_code == 429:
-            time.sleep(8 * (attempt + 1))
+            print("upstox 429, cooling down")
+            upstox_rl.cooldown(8 * (attempt + 1))   # every caller on this runner backs off
             continue
         if r.status_code in (401, 403):
             raise PermissionError(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
@@ -108,10 +141,17 @@ def fmt(x):
 
 
 # ----------------------------------------------------------------- universe
-def fetch_instruments(exch):
-    r = requests.get(INSTR_URL.format(exch), timeout=120)
-    r.raise_for_status()
-    return json.loads(gzip.GzipFile(fileobj=io.BytesIO(r.content)).read())
+def fetch_instruments(exch, tries=3):
+    for attempt in range(tries):
+        try:
+            r = requests.get(INSTR_URL.format(exch), timeout=120)
+            r.raise_for_status()
+            return json.loads(gzip.GzipFile(fileobj=io.BytesIO(r.content)).read())
+        except (requests.RequestException, OSError, ValueError) as e:
+            if attempt == tries - 1:
+                raise
+            print(f"instrument list {exch} failed ({e}), retrying")
+            time.sleep(10 * (attempt + 1))
 
 
 def build_universe():
@@ -160,15 +200,26 @@ def build_universe():
                     best[u] = (exp, r)
         for u, (_, r) in best.items():
             uni[r["instrument_key"]] = {"sym": r["trading_symbol"], "seg": "MCX", "fno": False}
-    # 4) BSE-only cash (BSE copies of NSE stocks share the same levels, so skipped)
+    # 4) BSE-only cash. Matched by ISIN, not symbol: a company's BSE symbol can differ from its NSE one
+    #    (it was then scanned twice), and an unrelated BSE company can share an NSE symbol (it was then
+    #    skipped). Only company shares (ISIN "INE..."): BSE_EQ also lists government securities and
+    #    state loans (IN0..IN9) and mutual fund / ETF units (INF).
     if INCLUDE_BSE:
+        nse_isins = {isin_of(r) for r in nse
+                     if r.get("segment") == "NSE_EQ" and r.get("instrument_type") == "EQ"}
         bse = fetch_instruments("BSE")
         for r in bse:
-            if r.get("segment") == "BSE_EQ":
-                s = r.get("trading_symbol")
-                if s and s not in eq:
-                    uni.setdefault(r["instrument_key"], {"sym": s, "seg": "BSE", "fno": False})
+            if r.get("segment") != "BSE_EQ":
+                continue
+            s, isin = r.get("trading_symbol"), isin_of(r)
+            if s and isin.startswith("INE") and isin not in nse_isins:
+                uni.setdefault(r["instrument_key"], {"sym": s, "seg": "BSE", "fno": False})
     return uni
+
+
+def isin_of(r):
+    """ISIN of an equity instrument: the isin field, else the part of the key after '|'."""
+    return (r.get("isin") or str(r.get("instrument_key", "")).split("|", 1)[-1]).upper()
 
 
 # ----------------------------------------------------------------- levels
@@ -177,7 +228,11 @@ def compute_levels(key):
     frm = today - dt.timedelta(days=75)
     url = f"{API}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}"
     r = get(url)
-    if r.status_code != 200:
+    if r is None:                                   # every attempt failed at the network level
+        raise ConnectionError(f"no response for {key}")
+    if r.status_code == 429 or r.status_code >= 500:  # temporary: an error, retried, never "no data"
+        raise RuntimeError(f"HTTP {r.status_code} for {key}")
+    if r.status_code != 200:                        # definite (e.g. 400 unknown instrument): no data
         return None
     candles = (r.json().get("data") or {}).get("candles") or []
     cur_wk = today.isocalendar()[:2]
@@ -200,29 +255,99 @@ def compute_levels(key):
             "wk": f"{cur_wk[0]}-{cur_wk[1]}", "mo": f"{cur_mo[0]}-{cur_mo[1]}"}
 
 
+def price_filtered(meta):
+    """MIN_PRICE applies to cash stocks only: F&O stocks, indices and MCX are always kept."""
+    return meta.get("seg") in ("NSE", "BSE") and not meta.get("fno")
+
+
+def apply_min_price(uni):
+    """Leave out cash stocks whose last price is below MIN_PRICE. One quote sweep (~40 calls).
+    Only a known low price removes a stock: a missing quote never does."""
+    if MIN_PRICE <= 0:
+        return uni
+    cash = [k for k, v in uni.items() if price_filtered(v)]
+    try:
+        q = fetch_quotes(cash)
+    except PermissionError as e:
+        tg(f"⚠️ HL scanner levels job: {e}")
+        raise
+    low = {k for k in cash if isinstance((q.get(k) or {}).get("last_price"), (int, float))
+           and q[k]["last_price"] < MIN_PRICE}
+    print(f"min price {MIN_PRICE:g}: {len(low)} of {len(cash)} cash stocks left out "
+          f"({len(cash) - len(q)} without a quote kept)")
+    return {k: v for k, v in uni.items() if k not in low}
+
+
+def shared_levels(today):
+    """Levels hl_current.py built today (levels_cur.json, pushed by HL live) from the same daily
+    candles: its PWH/PWL/PMH/PML are exactly this scanner's pwh/pwl/pmh/pml, so they are reused
+    instead of downloading the candles a second time. (Older versions kept them in state_cur.json.)"""
+    for path in ("levels_cur.json", "state_cur.json"):
+        st = load_json(path, {})
+        if st.get("date") == str(today) and st.get("levels"):
+            return st["levels"]
+    return {}
+
+
+def from_shared(entry, cur_wk, cur_mo):
+    """Our level entry from an hl_current entry, or None if it is missing or incomplete (then the
+    candles are downloaded here as before, e.g. a previous week with no trading days)."""
+    lv = (entry or {}).get("lv") or {}
+    if not all(isinstance(lv.get(k), (int, float)) for k in ("PWH", "PWL", "PMH", "PML")):
+        return None
+    return {"pwh": lv["PWH"], "pwl": lv["PWL"], "pmh": lv["PMH"], "pml": lv["PML"], "wk": cur_wk, "mo": cur_mo}
+
+
 def levels_mode():
     start = time.time()
     today = now_ist().date()
     cur_wk = "%d-%d" % today.isocalendar()[:2]
     cur_mo = f"{today.year}-{today.month}"
-    uni = build_universe()
+    uni = apply_min_price(build_universe())
     store = load_json(LEVELS_FILE, {"items": {}})
     items = store["items"]
     # drop instruments no longer in the universe
     for k in list(items):
         if k not in uni:
             del items[k]
-    todo = [k for k in uni if not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
-    print(f"universe={len(uni)} to_refresh={len(todo)}")
-    done = 0
+    # Instruments that gave no levels this week/month (too little history, unknown to Upstox) are
+    # remembered and not downloaded again until the week or month changes; they used to be retried
+    # every day, filling the run up to MAX_MINUTES.
+    period = f"{cur_wk}|{cur_mo}"
+    nodata = store["nodata"] = {k: p for k, p in (store.get("nodata") or {}).items()
+                                if k in uni and p == period}
+    todo = [k for k in uni if nodata.get(k) != period
+            and not (k in items and items[k].get("wk") == cur_wk and items[k].get("mo") == cur_mo)]
+    shared = shared_levels(today)
+    print(f"universe={len(uni)} to_refresh={len(todo)} no_data_skipped={len(nodata)} "
+          f"shared_from_hl_current={len(shared)}")
+    done, failed, streak, note, reused = 0, 0, 0, "", 0
     try:
         for k in todo:
             if (time.time() - start) / 60 > MAX_MINUTES:
+                note = f" Stopped at the {MAX_MINUTES:g}-minute cap."
                 break
-            lv = compute_levels(k)
+            lv = from_shared(shared.get(k), cur_wk, cur_mo)
+            if lv:                                  # no download needed
+                lv.update(uni[k]); items[k] = lv; reused += 1
+                continue
+            try:
+                lv = compute_levels(k)
+                streak = 0
+                if not lv:                          # answered, but no levels: skip until next week/month
+                    nodata[k] = period
+            except PermissionError:
+                raise
+            except Exception as e:                  # one bad instrument must not end the job
+                print("levels failed", k, repr(e)[:150])
+                lv, failed, streak = None, failed + 1, streak + 1
+                if streak >= 25:                    # network is down, not one bad symbol: stop, keep what we have
+                    note = f" Stopped after {streak} errors in a row: {repr(e)[:120]}"
+                    break
             if lv:
                 lv.update(uni[k])
                 items[k] = lv
+                nodata.pop(k, None)
             elif k in items:
                 items[k].update(uni[k])
             done += 1
@@ -232,25 +357,31 @@ def levels_mode():
     except PermissionError as e:
         tg(f"⚠️ HL scanner levels job: {e}")
         raise
-    store["updated"] = now_ist().isoformat()
-    save_json(LEVELS_FILE, store)
+    finally:                                        # always keep the levels computed so far
+        store["updated"] = now_ist().isoformat()
+        save_json(LEVELS_FILE, store)
     fresh = sum(1 for v in items.values() if v.get("wk") == cur_wk and v.get("mo") == cur_mo)
     tg(f"📚 HL levels refreshed: {fresh}/{len(uni)} instruments ready "
-       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}).")
+       f"(F&O {sum(1 for v in items.values() if v.get('fno'))}), {reused} reused from HL live, "
+       f"{done} downloaded, {len(nodata)} without data (skipped until next week/month), {failed} errors.{note}")
 
 
 # ----------------------------------------------------------------- scan
-def classify(ltp, hi, lo, level, side):
-    """side 'H' = resistance (prev high), 'L' = support (prev low)."""
+def classify(ltp, hi, lo, level, side, pc=None):
+    """side 'H' = resistance (prev high), 'L' = support (prev low). pc = previous close (None = unknown)."""
     if side == "H":
-        if ltp > level:
+        if pc is not None and pc > level:          # broken on an earlier day: not news today
+            return None
+        if ltp > level * (1 + BREAK_BUF_PCT / 100):
             return "BREAK"
         if hi >= level * (1 - TOUCH_PCT / 100):
             return "TOUCH"
         if ltp >= level * (1 - NEAR_PCT / 100):
             return "NEAR"
     else:
-        if ltp < level:
+        if pc is not None and pc < level:
+            return None
+        if ltp < level * (1 - BREAK_BUF_PCT / 100):
             return "BREAK"
         if lo <= level * (1 + TOUCH_PCT / 100):
             return "TOUCH"
@@ -264,8 +395,8 @@ def fetch_quotes(keys):
     for i in range(0, len(keys), 100):
         batch = keys[i:i + 100]
         r = get(f"{API}/market-quote/quotes", params={"instrument_key": ",".join(batch)})
-        if r.status_code != 200:
-            print("quote error", r.status_code, r.text[:150])
+        if r is None or r.status_code != 200:
+            print("quote error", "network" if r is None else f"{r.status_code} {r.text[:150]}")
             continue
         for q in (r.json().get("data") or {}).values():
             tokn = q.get("instrument_token")
@@ -278,7 +409,7 @@ def fetch_quotes(keys):
 def intraday_candles(key, tf, offset_min, now):
     """Today's completed tf-minute candles, built from 1-minute data. Returns [(idx, start_min, [o,h,l,c])]."""
     r = get(f"{API}/historical-candle/intraday/{quote(key, safe='')}/1minute")
-    if r.status_code != 200:
+    if r is None or r.status_code != 200:
         return []
     raw = (r.json().get("data") or {}).get("candles") or []
     buckets = {}
@@ -316,7 +447,10 @@ def is_rejection(b, level, side):
     return None
 
 
-MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+# Telegram status messages for a hand-run debug scan ("started", "no alerts", ...). This used to be
+# switched on by GITHUB_EVENT_NAME == workflow_dispatch (the old HL scan workflow), but HL live now
+# restarts itself with workflow_dispatch, which would send these on every 5-minute scan.
+MANUAL = os.environ.get("HL_SCAN_VERBOSE") == "1"
 
 
 def scan_mode():
@@ -351,6 +485,21 @@ def scan_mode():
         if MANUAL:
             tg("HL scan manual run: no levels ready for the open segments. Run HL levels first.")
         return
+    if not FORCE:
+        # exchange holidays: quotes still show the previous session, so skip segments that have
+        # not traded today (checked on a reference instrument, see market_day.py)
+        open_seg = {}
+        if equity_open and any(v.get("seg") != "MCX" for v in items.values()):
+            open_seg["EQ"] = market_day.traded_today("EQ", n)
+        mcx = [(k, v.get("sym")) for k, v in items.items() if v.get("seg") == "MCX"]
+        if mcx_open and mcx:
+            open_seg["MCX"] = market_day.traded_today("MCX", n, market_day.mcx_refs(mcx))
+        items = {k: v for k, v in items.items() if open_seg.get("MCX" if v.get("seg") == "MCX" else "EQ")}
+        if not items:
+            print("no segment has traded today (holiday or not open yet)")
+            if MANUAL:
+                tg("HL scan manual run OK - no trades today in the open segments (exchange holiday?).")
+            return
 
     state = load_json(STATE_FILE, {})
     if state.get("date") != str(today):
@@ -374,10 +523,14 @@ def scan_mode():
         hi, lo = ohlc.get("high") or ltp, ohlc.get("low") or ltp
         if not ltp:
             continue
+        if ltp < MIN_PRICE and price_filtered(lv):     # fell below MIN_PRICE since the levels were built
+            continue
+        nc = q.get("net_change")
+        pc = ltp - nc if nc is not None else None   # previous close
         hits = []
         for name in ("pwh", "pwl", "pmh", "pml"):
             side = "H" if name.endswith("h") else "L"
-            st = classify(ltp, hi, lo, lv[name], side)
+            st = classify(ltp, hi, lo, lv[name], side, pc)
             if not st:
                 continue
             sk = f"{k}|{name}"
@@ -406,7 +559,7 @@ def scan_mode():
     pending.sort(key=lambda x: x[0])
     t0, checked = time.time(), 0
     for prox, k, lv, ltp, cands in pending:
-        if time.time() - t0 > SCAN_BUDGET_SEC:
+        if time.time() - t0 > SCAN_BUDGET_SEC or checked >= RJ_MAX_CHECKS or time_left() < 15:
             print(f"rejection budget reached after {checked} of {len(pending)} checks")
             break
         offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
@@ -423,7 +576,8 @@ def scan_mode():
                     rj.append((name, side, start, b, wick))
         if rj:
             alerts.setdefault(k, [lv, ltp, [], []])[3].extend(rj)
-    print(f"quotes={len(quotes)}/{len(items)} rejection_checks={checked}/{len(pending)} alerts={len(alerts)}")
+    print(f"quotes={len(quotes)}/{len(items)} rejection_checks={checked}/{len(pending)} alerts={len(alerts)} "
+          f"rate_limit_wait={upstox_rl.waited()}s")
     alerts = [(k, v[0], v[1], v[2], v[3]) for k, v in alerts.items()]
 
     if not alerts:

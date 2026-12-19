@@ -14,6 +14,8 @@ Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural l
             if price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
+import upstox_rl
+import market_day
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -22,11 +24,17 @@ UP = "https://api.upstox.com/v2"
 INST = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
 DELTA = os.getenv("DELTA_BASE", "https://api.india.delta.exchange")
 CDCX_PUB, CDCX_API = "https://public.coindcx.com", "https://api.coindcx.com"
-STATE = "state_cur.json"
+STATE = "state_cur.json"        # small: alerts sent, crypto state, outbox (checkpointed every 30 min)
+LEVELS_CACHE = "levels_cur.json"  # large, rebuildable: today's universe and levels (saved less often)
 NEAR = float(os.getenv("NEAR_PCT", "0.3")) / 100
 TOUCH_TOL = 0.0005
 MIN_PRICE = float(os.getenv("MIN_PRICE", "20"))
 BUILD_SECONDS = int(os.getenv("BUILD_SECONDS", "200"))   # level-building time per run
+CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)  # epoch set by hl_loop.py; 0 = none
+SCAN_RESERVE = int(os.getenv("SCAN_RESERVE", "100"))      # s kept for quotes + crypto after level building
+
+def time_left():
+    return CYCLE_DEADLINE - time.time() if CYCLE_DEADLINE else float("inf")
 CALL_GAP = float(os.getenv("CALL_GAP", "0.9"))           # s between Upstox history calls (rate limit)
 DELTA_TOP = int(os.getenv("DELTA_TOP", "44"))
 COINDCX_TOP = int(os.getenv("COINDCX_TOP", "60"))
@@ -150,16 +158,70 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines):
             out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur))
     if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
 
-def send(text):
+OUTBOX_MAX_AGE = int(os.getenv("OUTBOX_MAX_AGE_MIN", "60")) * 60   # undelivered alerts older than this are dropped
+
+def chunks(text, limit=3800):
+    """Split on blank lines (between instruments) so an alert is never cut in two."""
+    out, cur = [], ""
+    for block in text.split("\n\n"):
+        while len(block) > limit:
+            out.append(block[:limit]); block = block[limit:]
+        if cur and len(cur) + 2 + len(block) > limit:
+            out.append(cur); cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    return out + ([cur] if cur else [])
+
+def post(text):
+    """One Telegram message. True only if Telegram accepted it; retries 429s and network errors."""
+    tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not tok or not chat:
+        print("telegram secrets missing"); return False
+    for attempt in range(3):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                              data={"chat_id": chat, "text": text}, timeout=30)
+        except requests.RequestException as e:
+            print("telegram error:", type(e).__name__); time.sleep(3 * (attempt + 1)); continue
+        if r.status_code == 200:
+            return True
+        if r.status_code == 429:
+            try: wait = float((r.json().get("parameters") or {}).get("retry_after", 5))
+            except ValueError: wait = 5
+            time.sleep(min(wait + 1, 60)); continue
+        print("telegram", r.status_code, r.text[:200])
+        if 400 <= r.status_code < 500: return False   # bad request/token: retrying now won't help
+        time.sleep(3 * (attempt + 1))
+    return False
+
+def send(text, outbox):
+    """Send text, then anything still in outbox. Undelivered chunks stay in outbox (a list of
+    [epoch, text]) for the next run, so a Telegram failure delays alerts instead of losing them."""
     if DRY: print(text); return
-    for n in range(0, len(text), 3800):
-        requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
-                      data={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text[n:n + 3800]}, timeout=30)
+    queue = [list(x) for x in outbox] + [[time.time(), c] for c in (chunks(text) if text else [])]
+    i = 0
+    try:
+        while i < len(queue):
+            t, c = queue[i]
+            age = time.time() - t
+            if age > OUTBOX_MAX_AGE:
+                print(f"dropping undelivered alert from {age / 60:.0f} min ago"); i += 1; continue
+            msg = c if age < 60 else f"(delayed {age / 60:.0f} min - check price before acting)\n" + c
+            if not post(msg):
+                print(f"telegram send failed, {len(queue) - i} message(s) kept for the next run"); break
+            i += 1
+    finally:                                         # whatever was not confirmed delivered stays queued
+        outbox[:] = [q for q in queue[i:] if time.time() - q[0] <= OUTBOX_MAX_AGE]
 
 # ---------------- Upstox: universe, levels, quotes ----------------
 def uget(url, **kw):
     h = {"Authorization": f"Bearer {os.environ['UPSTOX_TOKEN']}", "Accept": "application/json"}
-    r = requests.get(url, headers=h, timeout=30, **kw)
+    for attempt in range(3):
+        upstox_rl.acquire()                          # shared budget with hl_scanner.py / other jobs
+        r = requests.get(url, headers=h, timeout=30, **kw)
+        if r.status_code != 429:
+            break
+        upstox_rl.cooldown(8 * (attempt + 1))
     r.raise_for_status()
     return r.json()
 
@@ -216,19 +278,48 @@ def up_daily(key, today):
     c = uget(f"{UP}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}")["data"]["candles"]
     return [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4]) for x in c]
 
+LEVEL_TRIES = int(os.getenv("LEVEL_TRIES", "3"))     # tries per instrument per day on transient errors
+FAIL_STREAK = 10                                     # this many failures in a row = outage: stop this run
+
 def build_levels(st, today):
-    t0, built = time.time(), 0
+    """Fetch daily candles and build levels for instruments not built yet today.
+    Transient errors (network, 5xx, bad JSON) are retried in later runs, up to LEVEL_TRIES per day;
+    only a definite client error (4xx other than 429) or running out of tries drops an instrument
+    for the day. Previously any single error dropped it for the whole day."""
+    t0, built, streak, retrying = time.time(), 0, 0, 0
+    fails = st.setdefault("fails", {})
     for k in st["order"]:
         if k in st["levels"]: continue
-        if time.time() - t0 > BUILD_SECONDS: break
-        try: st["levels"][k] = analyze(up_daily(k, today), today)
+        if time.time() - t0 > BUILD_SECONDS or time_left() < SCAN_RESERVE: break
+        try:
+            st["levels"][k] = analyze(up_daily(k, today), today)
+            fails.pop(k, None); streak = 0
         except requests.HTTPError as e:
-            if e.response is not None and e.response.status_code == 429: print("rate limited, will resume"); break
-            st["levels"][k] = {}
-        except Exception: st["levels"][k] = {}
+            code = e.response.status_code if e.response is not None else None
+            if code == 429: print("rate limited, will resume"); break
+            if code is not None and 400 <= code < 500:    # bad instrument / request: retrying won't help
+                print(f"levels: {k} rejected ({code}), skipped today")
+                st["levels"][k] = {}
+            else:
+                streak += 1; retrying += _level_fail(st, k, f"HTTP {code}")
+        except Exception as e:                          # network error, timeout, unexpected response
+            streak += 1; retrying += _level_fail(st, k, repr(e)[:80])
         built += 1; time.sleep(CALL_GAP)
+        if streak >= FAIL_STREAK:
+            print(f"levels: {streak} failures in a row, stopping until the next run"); break
     left = sum(1 for k in st["order"] if k not in st["levels"])
-    print(f"levels built {built}, remaining {left} of {len(st['order'])}")
+    print(f"levels built {built}, remaining {left} of {len(st['order'])}" + (f", {retrying} to retry" if retrying else ""))
+
+def _level_fail(st, k, why):
+    """Count a transient failure. Returns 1 if the instrument will be retried in a later run."""
+    n = st["fails"][k] = st["fails"].get(k, 0) + 1
+    if n >= LEVEL_TRIES:
+        print(f"levels: {k} failed {n} times ({why}), skipped today")
+        st["levels"][k] = {}
+        st["fails"].pop(k)
+        return 0
+    print(f"levels: {k} failed ({why}), will retry ({n}/{LEVEL_TRIES})")
+    return 1
 
 def is_open(key, now):
     if now.weekday() > 4: return False
@@ -257,15 +348,23 @@ def cdcx_candles(pair):
     r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": pair, "interval": "1d", "limit": HIST_DAYS}, timeout=30).json()
     return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
 
-def scan_crypto(now_utc, sent, lines):
+def scan_crypto(now_utc, sent, lines, resume=None):
+    """Returns the label to start from next run if the cycle deadline cut this one short, so coins
+    near the end of the list are not skipped run after run."""
     today = now_utc.date()
     jobs = []
     try: jobs += [(f"DELTA:{s}", s, delta_candles) for s in delta_universe()]
     except Exception as e: print("delta universe fail", e)
     try: jobs += [(f"CDCX:{p}", p, cdcx_candles) for p in coindcx_universe()]
     except Exception as e: print("coindcx universe fail", e)
+    labels = [j[0] for j in jobs]
+    if resume in labels:                             # start where the last, cut-short run stopped
+        i = labels.index(resume); jobs = jobs[i:] + jobs[:i]
     done = 0
-    for label, sym, fn in jobs:
+    for n, (label, sym, fn) in enumerate(jobs):
+        if time_left() < 5:
+            print(f"crypto: cycle deadline, {len(jobs) - n} left for the next run")
+            return label
         try:
             c = fn(sym)
             t = next((x for x in c if x[0] == today), None)
@@ -274,38 +373,79 @@ def scan_crypto(now_utc, sent, lines):
         except Exception as e: print("crypto fail", label, e)
         time.sleep(0.15)
     print(f"crypto scanned {done}/{len(jobs)}")
+    return None
 
 # ---------------- main ----------------
+CRYPTO_PREFIXES = ("DELTA:", "CDCX:")
+
+
+def crypto_state(st, now):
+    """Crypto alert dedupe, reset on the UTC date (crypto daily candles and levels roll at 00:00 UTC
+    = 05:30 IST). Sharing the IST-dated "sent" made every crypto alert re-fire after midnight IST."""
+    utc_day = str(now.astimezone(UTC).date())
+    c = st.get("crypto")
+    if isinstance(c, dict) and c.get("date") == utc_day and isinstance(c.get("sent"), dict):
+        return c
+    if c is None and st.get("date") == str(now.date()) == utc_day:
+        # first run after this change: carry over today's crypto entries from the old shared "sent"
+        # (only when the IST and UTC dates agree, i.e. they all belong to this UTC day)
+        return {"date": utc_day, "sent": {k: v for k, v in (st.get("sent") or {}).items()
+                                          if k.startswith(CRYPTO_PREFIXES)}}
+    return {"date": utc_day, "sent": {}}
+
 def main(now=None):
     now = now or dt.datetime.now(IST); today = now.date()
     try: st = json.load(open(STATE))
     except Exception: st = {}
+    try: cache = json.load(open(LEVELS_CACHE))
+    except Exception: cache = {}
+    if cache.get("date") != str(today):
+        if st.get("date") == str(today) and st.get("order"):   # older format kept the cache in STATE
+            cache = {k: st.get(k) or {} for k in ("labels", "levels", "fails")}
+            cache.update(date=str(today), order=st["order"])
+        else:
+            cache = {"date": str(today), "labels": {}, "order": [], "levels": {}, "fails": {}}
+    crypto = crypto_state(st, now)                   # kept across the IST reset below
+    outbox = st.get("outbox") or []                  # undelivered Telegram messages, also kept
     if st.get("date") != str(today):
-        st = {"date": str(today), "labels": {}, "order": [], "levels": {}, "sent": {}}
+        st = {"date": str(today), "sent": {}}
+    st = {"date": st["date"], "sent": st.get("sent") or {}, "crypto": crypto, "outbox": outbox}
     lines = []
     if now.weekday() <= 4:
         try:
-            if not st["labels"]:
+            if not cache["labels"]:
                 labels, order, cash = universe_upstox()
                 cash = filter_price(cash) if cash else []
                 for k, l in cash: labels[k] = l; order.append(k)
-                st["labels"], st["order"] = labels, order
+                cache["labels"], cache["order"] = labels, order
                 print(f"universe: {len(order)} instruments ({len(cash)} cash after price filter)")
-            build_levels(st, today)
-            keys = [k for k in st["order"] if is_open(k, now) and (st["levels"].get(k) or {}).get("lv")]
+            build_levels(cache, today)
+            keys = [k for k in cache["order"] if is_open(k, now) and (cache["levels"].get(k) or {}).get("lv")]
+            if keys:                                  # exchange holidays: see market_day.py
+                seg = lambda k: "MCX" if "MCX" in k else "EQ"
+                mcx = [(k, cache["labels"].get(k)) for k in keys if seg(k) == "MCX"]
+                traded = {"EQ": any(seg(k) == "EQ" for k in keys) and market_day.traded_today("EQ", now),
+                          "MCX": bool(mcx) and market_day.traded_today("MCX", now, market_day.mcx_refs(mcx))}
+                keys = [k for k in keys if traded[seg(k)]]
             q = quotes(keys) if keys else {}
             for k in keys:
                 v = q.get(k) or {}
                 last, o = v.get("last_price"), v.get("ohlc") or {}
                 if not last or not o.get("high"): continue
-                evaluate(st["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], st["levels"][k], st["sent"], lines)
+                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k], st["sent"], lines)
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
-        scan_crypto(now.astimezone(UTC), st["sent"], lines)
-    json.dump(st, open(STATE, "w"))
+        crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"))
     print(f"alerts={len(lines)}")
-    if lines: send(f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines))
+    text = f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines) if lines else ""
+    if text or outbox:
+        try: send(text, outbox)                      # updates outbox itself, even if it raises
+        except Exception as e:                       # never lose the state (and the outbox) to a send bug
+            print("send failed:", repr(e))
+    for path, data in ((LEVELS_CACHE, cache), (STATE, st)):   # saved after sending, atomically
+        with open(path + ".tmp", "w") as f: json.dump(data, f)
+        os.replace(path + ".tmp", path)
 
 if __name__ == "__main__":
     main()
