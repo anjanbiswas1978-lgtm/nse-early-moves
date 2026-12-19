@@ -19,14 +19,36 @@ DISPATCH = os.environ.get("DISPATCH", "1") == "1"  # set DISPATCH=0 to stop star
 
 # workflow file, inputs, IST window (start, end) in which it is started once per weekday
 DAILY = [
-    ("hl-levels.yml", {}, (6, 30), (8, 0)),
+    ("hl-levels.yml", {}, (6, 30), (7, 45)),     # ends (50-min cap) before the 09:00 open
     ("scan.yml", {"session": "MCX"}, (8, 40), (10, 0)),
     ("scan.yml", {"session": "EQ"}, (8, 40), (10, 15)),
 ]
 
 
-def run(*args):
-    return subprocess.run([sys.executable, *args]).returncode
+# Upstox budget for HL live (see upstox_rl.py); the shares add up to < 2000 calls / 30 min.
+# Weekdays (IST):
+#   06:25-09:00  pre-market: HL live barely calls Upstox; HL levels (dispatched 06:30) gets 1600
+#   09:00-10:35  market + early-moves EQ (550) and MCX (250)
+#   10:35-15:45  market
+#   otherwise    HL live alone (MCX evening, nights, weekends)
+BUDGETS = [
+    (((6, 25), (9, 0)), {"UPSTOX_BUDGET_30M": "300", "UPSTOX_BUDGET_1M": "100"}),
+    (((9, 0), (10, 35)), {"UPSTOX_BUDGET_30M": "1100", "UPSTOX_BUDGET_1M": "220"}),
+    (((10, 35), (15, 45)), {"UPSTOX_BUDGET_30M": "1700", "UPSTOX_BUDGET_1M": "400"}),
+]
+BUDGET_FREE = {"UPSTOX_BUDGET_30M": "1800", "UPSTOX_BUDGET_1M": "450"}
+
+
+def budget(now):
+    if now.weekday() <= 4:
+        for (start, end), b in BUDGETS:
+            if start <= (now.hour, now.minute) < end:
+                return b
+    return BUDGET_FREE
+
+
+def run(*args, env=None):
+    return subprocess.run([sys.executable, *args], env={**os.environ, **(env or {})}).returncode
 
 
 def gh(*args):
@@ -105,9 +127,10 @@ def main():
         dispatch_daily(now)
         if os.environ.get("GITHUB_ACTIONS") == "true":
             refresh_levels()
+        env = budget(now)
         if PREV and now.weekday() <= 4:              # weekends: only crypto runs (inside hl_current.py)
-            print("prev scan rc =", run("hl_scanner.py", "scan"), flush=True)
-        print("current scan rc =", run("hl_current.py"), flush=True)
+            print("prev scan rc =", run("hl_scanner.py", "scan", env=env), flush=True)
+        print("current scan rc =", run("hl_current.py", env=env), flush=True)
         left = (end - dt.datetime.now(IST)).total_seconds()
         if left <= 0:
             break

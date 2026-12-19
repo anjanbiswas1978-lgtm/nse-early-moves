@@ -21,7 +21,18 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install requests
-      - run: python hl_scanner.py levels
+      - name: Refresh levels
+        run: |
+          # share of Upstox's ~2000 calls / 30 min (see upstox_rl.py and BUDGETS in hl_loop.py):
+          # large before the open, when HL live hardly calls Upstox; small if run by hand in market hours
+          now=$(TZ=Asia/Kolkata date +%H%M); dow=$(TZ=Asia/Kolkata date +%u)
+          if [ "$dow" -le 5 ] && [ "$now" -ge 0855 ] && [ "$now" -lt 1545 ]; then
+            export UPSTOX_BUDGET_30M=250 UPSTOX_BUDGET_1M=60
+          else
+            export UPSTOX_BUDGET_30M=1600 UPSTOX_BUDGET_1M=350
+          fi
+          echo "Upstox budget: $UPSTOX_BUDGET_30M / 30 min"
+          python hl_scanner.py levels
         env:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

@@ -14,6 +14,7 @@ Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural l
             if price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
+import upstox_rl
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -159,7 +160,12 @@ def send(text):
 # ---------------- Upstox: universe, levels, quotes ----------------
 def uget(url, **kw):
     h = {"Authorization": f"Bearer {os.environ['UPSTOX_TOKEN']}", "Accept": "application/json"}
-    r = requests.get(url, headers=h, timeout=30, **kw)
+    for attempt in range(3):
+        upstox_rl.acquire()                          # shared budget with hl_scanner.py / other jobs
+        r = requests.get(url, headers=h, timeout=30, **kw)
+        if r.status_code != 429:
+            break
+        upstox_rl.cooldown(8 * (attempt + 1))
     r.raise_for_status()
     return r.json()
 

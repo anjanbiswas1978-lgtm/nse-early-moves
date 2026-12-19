@@ -11,6 +11,8 @@ from urllib.parse import quote as urlq
 from zoneinfo import ZoneInfo
 import requests
 
+import upstox_rl
+
 IST = ZoneInfo("Asia/Kolkata")
 BASE = "https://api.upstox.com"
 TOKEN = os.environ["UPSTOX_TOKEN"]
@@ -44,6 +46,7 @@ def log(*a):
 
 def get(path, params=None, tries=4):
     for i in range(tries):
+        upstox_rl.acquire()                        # this workflow's share of the Upstox limit
         try:
             r = requests.get(BASE + path, headers=H, params=params, timeout=25)
         except requests.RequestException as e:
@@ -51,7 +54,7 @@ def get(path, params=None, tries=4):
         if r.status_code == 200:
             return r.json()
         if r.status_code == 429:
-            time.sleep(1.5 * (i + 1)); continue
+            upstox_rl.cooldown(5 * (i + 1)); continue
         if r.status_code in (401, 403):
             status(f"⚠️ Upstox token rejected ({r.status_code}). It may have expired: generate a new analytics token and update the UPSTOX_TOKEN secret.")
             raise SystemExit(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
@@ -436,7 +439,7 @@ def scan(uni, today):
     hits.sort(key=lambda x: -x[0])
     hits = hits[:15]
     SUMMARY = (f"universe {len(keys)} quoted {len(qs)} shortlist {len(picks)} "
-               f"with-candles {got_bars} alerts {len(hits)}")
+               f"with-candles {got_bars} alerts {len(hits)} rate-limit-wait {upstox_rl.waited()}s")
     log(SUMMARY)
     if hits:
         stamp = dt.datetime.now(IST).strftime("%H:%M")

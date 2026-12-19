@@ -30,6 +30,8 @@ from urllib.parse import quote
 
 import requests
 
+import upstox_rl
+
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 API = "https://api.upstox.com/v2"
 INSTR_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{}.json.gz"
@@ -49,6 +51,7 @@ RJ_WICK = float(os.environ.get("RJ_WICK", "0.5"))           # min wick as share 
 RJ_SL_BUF = float(os.environ.get("RJ_SL_BUF", "0.10"))      # SL buffer beyond the rejection candle, %
 RJ_POKE_PCT = float(os.environ.get("RJ_POKE_PCT", "1.0"))   # ignore levels the day's high/low pushed beyond by more than this %
 SCAN_BUDGET_SEC = float(os.environ.get("SCAN_BUDGET_SEC", "150"))  # max time spent on rejection checks per run
+RJ_MAX_CHECKS = int(os.environ.get("RJ_MAX_CHECKS", "80"))         # max rejection checks (API calls) per run
 MAX_MINUTES = float(os.environ.get("MAX_MINUTES", "50"))
 FORCE = os.environ.get("FORCE", "0") == "1"
 
@@ -108,6 +111,7 @@ def get(url, params=None, retries=4):
     or None if every attempt failed at the network level. Raises PermissionError on 401/403."""
     r = None
     for attempt in range(retries):
+        upstox_rl.acquire()
         try:
             r = requests.get(url, headers=HDR, params=params, timeout=30)
         except requests.RequestException as e:
@@ -116,7 +120,8 @@ def get(url, params=None, retries=4):
             time.sleep(3 * (attempt + 1))
             continue
         if r.status_code == 429:
-            time.sleep(8 * (attempt + 1))
+            print("upstox 429, cooling down")
+            upstox_rl.cooldown(8 * (attempt + 1))   # every caller on this runner backs off
             continue
         if r.status_code in (401, 403):
             raise PermissionError(f"Upstox auth failed ({r.status_code}): {r.text[:200]}")
@@ -454,7 +459,7 @@ def scan_mode():
     pending.sort(key=lambda x: x[0])
     t0, checked = time.time(), 0
     for prox, k, lv, ltp, cands in pending:
-        if time.time() - t0 > SCAN_BUDGET_SEC:
+        if time.time() - t0 > SCAN_BUDGET_SEC or checked >= RJ_MAX_CHECKS:
             print(f"rejection budget reached after {checked} of {len(pending)} checks")
             break
         offset = 9 * 60 if lv.get("seg") == "MCX" else 9 * 60 + 15
@@ -471,7 +476,8 @@ def scan_mode():
                     rj.append((name, side, start, b, wick))
         if rj:
             alerts.setdefault(k, [lv, ltp, [], []])[3].extend(rj)
-    print(f"quotes={len(quotes)}/{len(items)} rejection_checks={checked}/{len(pending)} alerts={len(alerts)}")
+    print(f"quotes={len(quotes)}/{len(items)} rejection_checks={checked}/{len(pending)} alerts={len(alerts)} "
+          f"rate_limit_wait={upstox_rl.waited()}s")
     alerts = [(k, v[0], v[1], v[2], v[3]) for k, v in alerts.items()]
 
     if not alerts:

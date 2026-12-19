@@ -36,4 +36,8 @@ jobs:
           SESSION: ${{ inputs.session || 'EQ' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
           END_HHMM: ${{ github.event.inputs.end_hhmm || '10:30' }}
+          # share of Upstox's ~2000 calls / 30 min: EQ and MCX run at the same time as HL live
+          # (1100, see BUDGETS in hl_loop.py), so 1100 + 550 + 250 stays under 2000
+          UPSTOX_BUDGET_30M: ${{ (inputs.session || 'EQ') == 'MCX' && '250' || '550' }}
+          UPSTOX_BUDGET_1M: ${{ (inputs.session || 'EQ') == 'MCX' && '80' || '150' }}
         run: python scanner.py
