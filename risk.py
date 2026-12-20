@@ -252,8 +252,20 @@ def crypto_data(key):
                     bid, ask = max(bids), min(asks); break
             except Exception as e:
                 print("risk: CoinDCX order book failed", url, repr(e))
-        cd = lambda iv, n: requests.get(f"{hl_current.CDCX_PUB}/market_data/candles", timeout=20,
-                                        params={"pair": pair, "interval": iv, "limit": n}).json()
+        def cd(iv, n):
+            # CoinDCX answers a request it will not serve with an error object, not a list; try
+            # smaller limits (hl_current's 80 daily candles are known to work) before giving up.
+            body = None
+            for lim in dict.fromkeys((n, 500, 80)):
+                if lim > n:
+                    continue
+                body = requests.get(f"{hl_current.CDCX_PUB}/market_data/candles", timeout=20,
+                                    params={"pair": pair, "interval": iv, "limit": lim}).json()
+                if isinstance(body, list) and body:
+                    if lim != n:
+                        print(f"risk: CoinDCX {pair} {iv} candles served with limit {lim} (not {n})")
+                    return body
+            raise ValueError(f"CoinDCX {iv} candles: {str(body)[:120]}")
         conv = lambda r: (int(r["time"]) // 1000, float(r["open"]), float(r["high"]), float(r["low"]),
                           float(r["close"]), float(r.get("volume") or 0))
         daily = [conv(r) for r in cd("1d", 800)]
