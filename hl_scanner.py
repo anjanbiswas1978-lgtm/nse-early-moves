@@ -611,7 +611,7 @@ def scan_mode():
                 if risk > 0:
                     lines.append(f"    SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
                     paper.signal("prev", k, lv["sym"], "long" if side == "H" else "short", ltp, sl, t1, t2,
-                                 f"BREAK {LEVEL_NAMES[name]}", "market", dh, dl)
+                                 f"BREAK {LEVEL_NAMES[name]}", "market", dh, dl, lvl, lvl)
         for name, side, start, b, wick in rj:
             lvl = lv[name]
             o_, h_, l_, c_ = b
@@ -632,7 +632,7 @@ def scan_mode():
                 # paper fill at the price now (the candle close is already past); the stop and targets
                 # stay where the alert puts them, so a fill already past T1 or the stop is not taken
                 paper.signal("prev", k, lv["sym"], "short" if side == "H" else "long", ltp, sl, t1, t2,
-                             f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl)
+                             f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl, lvl, h_ if side == "H" else l_)
     tg("\n".join(lines))
     save_json(STATE_FILE, state)
 

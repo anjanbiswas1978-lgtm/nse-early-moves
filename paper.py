@@ -17,6 +17,11 @@ Management (checked every cycle, ~5 min, against the highs and lows since the la
     (the end of the crypto day the levels belong to); unfilled orders expire then
   - results are in R (1R = entry-to-stop distance), net of PAPER_COST_PCT round-trip costs
 
+Risk-approved book: every signal is also reviewed by risk.py (strict rules: limits, liquidity, volume,
+order flow, structure, option chain, events, net R:R >= 2.2, 1% risk sizing). An APPROVE opens a
+second, separate position with the reviewer's own stop, target and quantity, closed in full at the
+target or the stop (or the session end). Its results are shown next to the main book's.
+
 Files: paper_signals.jsonl (written by the scanners, emptied here), paper.json (open positions,
 orders, Telegram outbox), paper_trades.csv (every closed trade). Telegram: one message per cycle
 with fills and exits (PAPER_NOTIFY=0 mutes it), and a daily summary after 23:40 IST.
@@ -34,8 +39,9 @@ SUMMARY_AT = (23, 40)
 CLOSE = {"EQ": (15, 20), "MCX": (23, 25), "CRYPTO": (5, 25)}
 LATE_MIN = 10                     # no new trades in the last 10 minutes before the session close
 CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)
-FIELDS = ["id", "source", "name", "key", "side", "kind", "signal_ist", "fill_ist", "exit_ist",
-          "entry", "sl", "t1", "t2", "exit_price", "result", "r", "pct"]
+FIELDS = ["book", "id", "source", "name", "key", "side", "kind", "signal_ist", "fill_ist", "exit_ist",
+          "entry", "sl", "t1", "t2", "exit_price", "result", "r", "pct", "qty", "pnl_inr"]
+RISK = os.getenv("PAPER_RISK", "1") == "1"          # the risk-approved book (risk.py)
 SRC = {"cur": "HL current", "prev": "HL prev"}
 
 
@@ -44,7 +50,7 @@ def fmt(x):
 
 
 # ---------------- called by the scanners ----------------
-def signal(src, key, name, side, entry, sl, t1, t2, kind, order="market", dh=None, dl=None):
+def signal(src, key, name, side, entry, sl, t1, t2, kind, order="market", dh=None, dl=None, lvl=None, inval=None):
     """Record a trade the scanner just alerted. Never raises: a paper-trading problem must not stop alerts."""
     try:
         if not ENABLED or os.getenv("DRY_RUN") == "1":
@@ -55,7 +61,7 @@ def signal(src, key, name, side, entry, sl, t1, t2, kind, order="market", dh=Non
             return                                     # stop or targets on the wrong side: not a trade
         rec = {"t": time.time(), "src": src, "key": key, "name": name, "side": side, "kind": kind,
                "order": order, "entry": vals[0], "sl": vals[1], "t1": vals[2], "t2": vals[3],
-               "dh": dh, "dl": dl}
+               "dh": dh, "dl": dl, "lvl": lvl, "inval": inval}
         with open(SIGNALS, "a") as f:                  # both scanners append at the same time
             fcntl.flock(f, fcntl.LOCK_EX)
             f.write(json.dumps(rec) + "\n"); f.flush()
@@ -92,7 +98,12 @@ def load_book():
         b = {}
     b.setdefault("open", []); b.setdefault("seq", 0); b.setdefault("outbox", [])
     b.setdefault("summary_date", ""); b.setdefault("skipped", {})
+    b.setdefault("risk_day", {"date": "", "taken": 0, "consec_losses": 0, "pnl_inr": 0.0})
     return b
+
+
+def is_risk(p):
+    return p.get("book") == "risk"
 
 
 def take_signals():
@@ -114,6 +125,16 @@ def take_signals():
 
 def log_rows(rows):
     new = not os.path.exists(LOG) or os.path.getsize(LOG) == 0
+    if not new:                                       # older file without the newer columns: rewrite it
+        with open(LOG, newline="") as f:
+            old = list(csv.DictReader(f))
+            head = old and list(old[0].keys())
+        if head and head != FIELDS:
+            with open(LOG, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=FIELDS)
+                w.writeheader()
+                for r in old:
+                    w.writerow({k: r.get(k, "") or ("all" if k == "book" else "") for k in FIELDS})
     with open(LOG, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         if new:
@@ -129,9 +150,10 @@ def admit(book, s, events, now):
         n = book["skipped"].setdefault(day, {}).setdefault(why, [])
         if s["name"] not in n:
             n.append(s["name"])
-    if any(p["key"] == s["key"] for p in book["open"]):
+    main = [p for p in book["open"] if not is_risk(p)]
+    if any(p["key"] == s["key"] for p in main):
         return skip("already in a trade")
-    if len(book["open"]) >= MAX_OPEN:
+    if len(main) >= MAX_OPEN:
         return skip("max open reached")
     cb = close_by(s["key"], s["t"])
     if cb - s["t"] < LATE_MIN * 60 or now >= cb:
@@ -157,7 +179,58 @@ def admit(book, s, events, now):
 def result_r(p):
     risk = abs(p["entry"] - p["sl0"])
     gross = sum(q * p["d"] * (px - p["entry"]) for q, px in p["booked"]) / risk
-    return gross - p["entry"] * COST_PCT / 100 / risk
+    return gross - p["entry"] * p.get("cost_pct", COST_PCT) / 100 / risk
+
+
+def pnl_inr(p):
+    """Risk book only: money result of the position, costs included."""
+    per_unit = sum(q * p["d"] * (px - p["entry"]) for q, px in p["booked"]) - p["entry"] * p["cost_pct"] / 100
+    return per_unit * p["qty"] * p["unit"] * p["fx"]
+
+
+def risk_admit(book, signals, events, now):
+    """Review each signal (once per instrument per cycle) and open the approved ones in the risk book."""
+    import risk
+    today = dt.datetime.fromtimestamp(now, IST).date()
+    day = book["risk_day"]
+    if day.get("date") != str(today):
+        day.update(date=str(today), taken=0, consec_losses=0, pnl_inr=0.0)
+    ref, evs, seen = risk.ref_data(today), risk.load_events(), set()
+    for s in signals:
+        if s["key"] in seen:
+            continue
+        seen.add(s["key"])
+        cb = close_by(s["key"], s["t"])
+        if CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
+            out, plan = risk.decide(s, ["R0 not reviewed: no time left in this cycle"], None, {}, "")
+        elif cb - s["t"] < LATE_MIN * 60 or now >= cb:
+            out, plan = risk.decide(s, ["R2 too close to the session end"], None, {}, "")
+        else:
+            state = dict(day, open=[p for p in book["open"] if is_risk(p)])
+            try:
+                out, plan = risk.review(s, state, ref, evs, now)
+            except Exception as e:
+                out, plan = risk.decide(s, [f"R0 review error ({type(e).__name__}: {str(e)[:80]})"], None, {}, "")
+        risk.log_decision(s, out, now)
+        print(f"risk: {s['name']} {s['side']} -> {out['decision']} {out['failed_rules'][:3]}")
+        if out["decision"] != "APPROVE":
+            continue
+        book["seq"] += 1; day["taken"] += 1
+        d = 1 if s["side"] == "long" else -1
+        p = {"book": "risk", "id": book["seq"], "src": s["src"], "key": s["key"], "name": s["name"],
+             "side": s["side"], "d": d, "kind": s["kind"], "order": s["order"], "entry": plan["entry"],
+             "sl0": plan["sl"], "sl": plan["sl"], "t1": plan["target"], "t2": plan["target"],
+             "t_sig": s["t"], "t_fill": None, "close_by": cb, "left": 1.0, "booked": [], "lp": s["entry"],
+             "dh": s.get("dh"), "dl": s.get("dl"), "ct": s["t"], "qty": plan["qty"], "unit": plan["unit"],
+             "fx": plan["fx"], "cost_pct": plan["cost_pct"]}
+        p["status"] = "open" if s["order"] == "market" else "pending"
+        if p["status"] == "open":
+            p["t_fill"] = s["t"]
+        events.append(f"🛡 APPROVED {'Long' if d == 1 else 'Short'} {p['name']} "
+                      f"{'@' if p['status'] == 'open' else 'limit @'} {fmt(p['entry'])} · SL {fmt(p['sl'])} · "
+                      f"target {fmt(p['t2'])} ({plan['target_name']}) · qty {fmt(p['qty'])} · "
+                      f"risk ₹{plan['risk_inr']:,.0f} · net R:R {plan['rr']:.2f}")
+        book["open"].append(p)
 
 
 def close(p, px, why, now, events, rows):
@@ -166,8 +239,13 @@ def close(p, px, why, now, events, rows):
     r = result_r(p)
     avg = sum(q * x for q, x in p["booked"])
     icon = {"T2": "✅", "T1+BE": "☑️", "SL": "❌", "time": "⏱"}.get(why, "•")
-    events.append(f"{icon} {p['name']} {p['side']} closed ({why}) @ {fmt(px)} → {r:+.2f}R")
-    rows.append({"id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"], "side": p["side"],
+    money = pnl_inr(p) if is_risk(p) else None
+    if is_risk(p) and why == "T2":
+        why = "target"
+    events.append(f"{'🛡 ' if is_risk(p) else ''}{icon} {p['name']} {p['side']} closed ({why}) @ {fmt(px)} → {r:+.2f}R"
+                  + (f" (₹{money:+,.0f})" if money is not None else ""))
+    rows.append({"book": "risk" if is_risk(p) else "all", "qty": p.get("qty", ""),
+                 "pnl_inr": round(money, 2) if money is not None else "", "id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"], "side": p["side"],
                  "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": ist(p["t_fill"]),
                  "exit_ist": ist(now), "entry": round(p["entry"], 6), "sl": round(p["sl0"], 6),
                  "t1": round(p["t1"], 6), "t2": round(p["t2"], 6), "exit_price": round(avg, 6), "result": why, "r": round(r, 3),
@@ -183,13 +261,14 @@ def step(p, hi, lo, last, now, events, rows):
     if p["status"] == "pending":
         if hit_stop(p["entry"]):                                         # limit at the level filled
             p["status"], p["t_fill"] = "open", now
-            events.append(f"▶ {p['name']} {p['side']} retest filled @ {fmt(p['entry'])}")
+            events.append(f"{'🛡 ' if is_risk(p) else ''}▶ {p['name']} {p['side']} retest filled @ {fmt(p['entry'])}")
             if hit_stop(p["sl"]):                                        # and the stop, same interval
                 close(p, p["sl"], "SL", now, events, rows)
             return
         if now >= p["close_by"]:
-            events.append(f"⌛ {p['name']} {p['side']} retest order expired unfilled")
-            rows.append({"id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"],
+            events.append(f"{'🛡 ' if is_risk(p) else ''}⌛ {p['name']} {p['side']} retest order expired unfilled")
+            rows.append({"book": "risk" if is_risk(p) else "all", "qty": p.get("qty", ""), "pnl_inr": "",
+                         "id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"],
                          "side": p["side"], "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": "",
                          "exit_ist": ist(now), "entry": p["entry"], "sl": p["sl0"], "t1": p["t1"], "t2": p["t2"],
                          "exit_price": "", "result": "expired", "r": "", "pct": ""})
@@ -199,6 +278,9 @@ def step(p, hi, lo, last, now, events, rows):
         # a gap through the stop fills at the first price beyond it, not at the stop
         px = min(p["sl"], hi) if d == 1 else max(p["sl"], lo)
         close(p, px, "T1+BE" if p["left"] < 1.0 else "SL", now, events, rows)
+        return
+    if p["t1"] == p["t2"] and reach(p["t2"]):                          # single target (risk book)
+        close(p, p["t2"], "T2", now, events, rows)
         return
     if p["left"] == 1.0 and reach(p["t1"]):
         p["booked"].append((0.5, p["t1"])); p["left"] = 0.5; p["sl"] = p["entry"]
@@ -258,6 +340,8 @@ def summary(book, day):
     rows = []
     if os.path.exists(LOG):
         rows = [r for r in csv.DictReader(open(LOG)) if r["result"] != "expired"]
+    rrows = [r for r in rows if r.get("book") == "risk"]
+    rows = [r for r in rows if r.get("book") != "risk"]
     today = [r for r in rows if r["exit_ist"].startswith(day)]
     tot = lambda rs: sum(float(r["r"]) for r in rs)
     lines = [f"📒 Paper trading summary {day}"]
@@ -275,13 +359,51 @@ def summary(book, day):
     sk = book["skipped"].get(day) or {}
     if sk:
         lines.append("Not taken: " + ", ".join(f"{len(n)} {why}" for why, n in sk.items()))
-    op = [p for p in book["open"] if p["status"] != "closed"]
+    op = [p for p in book["open"] if p["status"] != "closed" and not is_risk(p)]
     if op:
         lines.append(f"Still open: {len(op)} (" + ", ".join(p["name"] for p in op[:8]) + (" …" if len(op) > 8 else "") + ")")
     if rows:
         w = sum(float(r["r"]) > 0.05 for r in rows)
         lines.append(f"Since start: {len(rows)} trades, win rate {w / len(rows) * 100:.0f}%, net {tot(rows):+.2f}R")
+    if RISK:
+        lines += [""] + risk_summary(book, day, rrows)
     return "\n".join(lines)
+
+
+def risk_summary(book, day, rows):
+    import collections
+    money = lambda rs: sum(float(r["pnl_inr"] or 0) for r in rs)
+    today = [r for r in rows if r["exit_ist"].startswith(day)]
+    lines = ["🛡 Risk-approved book"]
+    dec = []
+    try:
+        dec = [json.loads(l) for l in open("risk_decisions.jsonl")]
+    except FileNotFoundError:
+        pass
+    dec = [x for x in dec if x["time_ist"].startswith(day)]
+    ok = sum(x["review"]["decision"] == "APPROVE" for x in dec)
+    lines.append(f"Reviewed {len(dec)} signals: {ok} approved, {len(dec) - ok} rejected")
+    def rule(f):                                     # the rule's name: words up to the first number
+        words = []
+        for w in f.split(" "):
+            if words and any(ch.isdigit() for ch in w) or w.startswith("("):
+                break
+            words.append(w)
+        return " ".join(words)
+    why = collections.Counter(rule(f) for x in dec for f in x["review"]["failed_rules"])
+    if why:
+        lines.append("Most failed: " + "; ".join(f"{k} ({n})" for k, n in why.most_common(3)))
+    if today:
+        w = sum(float(r["r"]) > 0.05 for r in today)
+        lines.append(f"Closed {len(today)}: {w} won · net {sum(float(r['r']) for r in today):+.2f}R · ₹{money(today):+,.0f}")
+    op = [p for p in book["open"] if is_risk(p) and p["status"] != "closed"]
+    if op:
+        lines.append(f"Still open: {len(op)} (" + ", ".join(p["name"] for p in op) + ")")
+    if rows:
+        w = sum(float(r["r"]) > 0.05 for r in rows)
+        lines.append(f"Since start: {len(rows)} trades, win rate {w / len(rows) * 100:.0f}%, "
+                     f"net {sum(float(r['r']) for r in rows):+.2f}R · ₹{money(rows):+,.0f}")
+    return lines
 
 
 # ---------------- main ----------------
@@ -291,8 +413,14 @@ def main():
     import hl_current
     now = time.time()
     book, events, rows = load_book(), [], []
-    for s in sorted(take_signals(), key=lambda s: s["t"]):
+    signals = sorted(take_signals(), key=lambda s: s["t"])
+    for s in signals:
         admit(book, s, events, now)
+    if RISK and signals:
+        try:
+            risk_admit(book, signals, events, now)
+        except Exception as e:                       # the main book carries on regardless
+            print("paper: risk review failed:", repr(e))
     live = [p for p in book["open"] if p["status"] != "closed"]
     eq = [p for p in live if venue(p["key"]) != "CRYPTO"]
     moves = {}
@@ -321,6 +449,13 @@ def main():
         elif now >= p["close_by"] + 1800:            # no price for 30 min after the close: use the last known
             step(p, p["lp"], p["lp"], p["lp"], now, events, rows)
     book["open"] = [p for p in book["open"] if p["status"] != "closed"]
+    day = book["risk_day"]
+    for r in rows:                                   # risk book circuit breaker: today's results
+        if r["book"] == "risk" and r["result"] != "expired":
+            if day.get("date") != str(dt.datetime.now(IST).date()):
+                day.update(date=str(dt.datetime.now(IST).date()), taken=0, consec_losses=0, pnl_inr=0.0)
+            day["pnl_inr"] += float(r["pnl_inr"] or 0)
+            day["consec_losses"] = day["consec_losses"] + 1 if float(r["r"]) < 0 else 0
     if rows:
         log_rows(rows)
     texts = []
@@ -330,6 +465,11 @@ def main():
     if (n.hour, n.minute) >= SUMMARY_AT and book["summary_date"] != str(n.date()):
         texts.append(summary(book, str(n.date())))
         book["summary_date"] = str(n.date())
+        try:
+            import risk
+            risk.prune_decisions()
+        except Exception as e:
+            print("paper: decisions prune failed:", repr(e))
         book["skipped"] = {k: v for k, v in book["skipped"].items() if k >= str(n.date() - dt.timedelta(days=7))}
     print(f"paper: {len(events)} events, {len(rows)} closed, {len(book['open'])} open/pending")
     if texts or book["outbox"]:
