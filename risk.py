@@ -28,6 +28,11 @@ Rules (numbers are env-configurable, see the constants below):
                      lot is already more), and the position value is at most 1x capital for cash
                      stocks, 5x for index futures and MCX, 3x for crypto (a tight stop is sized
                      down to that, not up to 1% risk)
+Swing profile (review(..., profile="swing")): the same signals, reviewed for a multi-day hold.
+Differences: BSE stocks and stocks outside Nifty 500 / F&O are allowed (the liquidity rules still
+apply); only 09:15-09:30 is a no-trade window; volume = today's volume against the 20-day average,
+in proportion to the session elapsed; events within 24 h reject; stop 0.25 daily ATR beyond the
+invalidation; net R:R >= 3.0 after delivery / overnight costs; at most 5 open swing trades.
 The review of each signal is written, in the reviewer's JSON format, to risk_decisions.jsonl."""
 import csv, io, json, math, os, time, datetime as dt
 from urllib.parse import quote
@@ -58,6 +63,19 @@ COST_PCT = {"EQ": float(os.getenv("RISK_COST_EQ", "0.12")), "FUT": float(os.gete
             "MCX": float(os.getenv("RISK_COST_MCX", "0.06")), "CRYPTO": float(os.getenv("RISK_COST_CRYPTO", "0.12"))}
 NOISE = (((9, 15), (9, 30)), ((12, 30), (13, 45)))
 REF, DECISIONS, EVENTS = "risk_ref.json", "risk_decisions.jsonl", "events.csv"
+PROFILES = {
+    "intraday": {"min_rr": MIN_RR, "stop_buf_atr": STOP_BUF_ATR, "cost": COST_PCT, "noise": NOISE,
+                 "universe": True, "volume": "5m", "event_min": EVENT_MIN, "max_open": None},
+    "swing": {"min_rr": float(os.getenv("SWING_MIN_RR", "3.0")),
+              "stop_buf_atr": float(os.getenv("SWING_STOP_BUF_ATR", "0.25")),
+              # round trip incl. slippage: cash delivery (STT 0.1% each side), futures, MCX, crypto (+ funding)
+              "cost": {"EQ": float(os.getenv("SWING_COST_EQ", "0.25")), "FUT": float(os.getenv("SWING_COST_FUT", "0.06")),
+                       "MCX": float(os.getenv("SWING_COST_MCX", "0.06")), "CRYPTO": float(os.getenv("SWING_COST_CRYPTO", "0.2"))},
+              "noise": (((9, 15), (9, 30)),), "universe": False, "volume": "day",
+              "event_min": int(os.getenv("SWING_EVENT_MIN", str(24 * 60))),
+              "max_open": int(os.getenv("SWING_MAX_OPEN", "5"))},
+}
+SESSION_MIN = {"EQ": 375, "BSE": 375, "INDEX": 375, "MCX": 870, "CRYPTO": 1440}
 UP = "https://api.upstox.com/v2"
 VIX_KEY = "NSE_INDEX|India VIX"
 MCX_GROUPS = {"BULLION": ("GOLD", "SILVER"), "ENERGY": ("CRUDE", "NATURALGAS", "NATGAS"),
@@ -247,8 +265,9 @@ def crypto_data(key):
     if turnover_usd is None:                         # CoinDCX: 20-day average of volume x close
         last = daily[-20:]
         turnover_usd = sum(r[4] * r[5] for r in last) / len(last) if last else 0
+    start = dt.datetime.combine(today, dt.time(), UTC).timestamp()
     return {"bid": bid, "ask": ask, "turnover_cr": turnover_usd * USDINR / 1e7, "daily": daily,
-            "m5": sorted(m5), "session_start": dt.datetime.combine(today, dt.time(), UTC).timestamp()}
+            "m5": sorted(m5), "session_start": start, "day_volume": sum(r[5] for r in m5 if r[0] >= start)}
 
 
 def option_wall(key, entry, d):
@@ -337,8 +356,19 @@ def cvd_estimate(m5, session_start):
 
 
 # ---------------- the review ----------------
-def review(s, state, ref, events, now, gather=None):
+def day_volume_ratio(md, seg, now):
+    """Today's volume so far against the 20-day average daily volume, in proportion to the part of
+    the session that has passed (counted as at least a fifth, so an early hour is not scaled > 5x)."""
+    vols = [r[5] for r in (md.get("vol_daily") or md["daily"])[-20:] if r[5]]
+    if len(vols) < 10 or not md.get("day_volume"):
+        return None
+    frac = min(1.0, max(0.2, (now - md["session_start"]) / 60 / SESSION_MIN[seg]))
+    return md["day_volume"] / (sum(vols) / len(vols) * frac)
+
+
+def review(s, state, ref, events, now, gather=None, profile="intraday"):
     """Returns (decision dict in the reviewer's JSON format, plan for the paper book or None)."""
+    P = PROFILES[profile]
     key, name, d = s["key"], s["name"], 1 if s["side"] == "long" else -1
     seg = segment(key)
     fails, facts = [], {}
@@ -356,20 +386,24 @@ def review(s, state, ref, events, now, gather=None):
     clash = [p["name"] for p in state["open"] if group(p["key"], p["name"], ref) == g]
     if clash:
         fails.append(f"R1 open trade in the same sector/correlated group ({g}: {clash[0]})")
+    if P["max_open"] is not None and len(state["open"]) >= P["max_open"]:
+        fails.append(f"R1 open {profile} trades {len(state['open'])} >= {P['max_open']}")
     # R2 instrument quality (static)
-    if seg == "BSE":
+    if seg == "BSE" and P["universe"]:
         fails.append("R2 BSE stock")
-    if seg == "EQ" and key not in set(ref.get("fno") or []) and isin(key) not in (ref.get("sector") or {}):
+    if P["universe"] and seg == "EQ" and key not in set(ref.get("fno") or []) and isin(key) not in (ref.get("sector") or {}):
         fails.append("R2 outside Nifty 500 and NSE F&O" + ("" if ref.get("sector") else " (Nifty 500 list unavailable)"))
     if seg in ("EQ", "BSE") and s["entry"] < MIN_PRICE:
         fails.append(f"R2 price {s['entry']:.2f} < {MIN_PRICE:g}")
-    if seg != "CRYPTO" and any(a <= (t.hour, t.minute) < b for a, b in NOISE):
-        fails.append(f"R2 time {t:%H:%M} in a no-trade window (09:15-09:30, 12:30-13:45)")
+    if seg != "CRYPTO" and any(a <= (t.hour, t.minute) < b for a, b in P["noise"]):
+        wins = ", ".join(f"{a[0]:02d}:{a[1]:02d}-{b[0]:02d}:{b[1]:02d}" for a, b in P["noise"])
+        fails.append(f"R2 time {t:%H:%M} in a no-trade window ({wins})")
     # R4 scheduled events
     for et, scope, desc in events:
         hit = scope in ("ALL", name.upper()) or (scope == "NSE" and seg in ("EQ", "INDEX")) or scope == seg
-        if hit and abs(et - now) <= EVENT_MIN * 60:
-            fails.append(f"R4 event within {EVENT_MIN} min: {desc or scope}")
+        if hit and -3600 <= et - now <= P["event_min"] * 60:   # an hour after, up to the window ahead
+            span = f"{P['event_min'] // 60} h" if P["event_min"] >= 120 else f"{P['event_min']} min"
+            fails.append(f"R4 event within {span}: {desc or scope}")
             break
     if fails:
         return decide(s, fails, None, facts, "static checks failed; market data not fetched")
@@ -394,11 +428,15 @@ def review(s, state, ref, events, now, gather=None):
         if sp > MAX_SPREAD_PCT:
             fails.append(f"R2 bid_ask_spread {sp:.2f}% > {MAX_SPREAD_PCT}%")
     # R3 order flow and structure
-    vr = volume_ratio(md["m5"], now); facts["volume_ratio"] = round(vr, 2) if vr else None
+    if P["volume"] == "day":
+        vr = day_volume_ratio(md, seg, now); what = "today's volume", "20-day average (time-adjusted)"
+    else:
+        vr = volume_ratio(md["m5"], now); what = "breakout volume", "20-candle average"
+    facts["volume_ratio"] = round(vr, 2) if vr else None
     if vr is None:
-        fails.append("R3 not enough intraday volume history")
+        fails.append(f"R3 not enough volume history for {what[0]}")
     elif vr < VOL_MULT:
-        fails.append(f"R3 breakout volume {vr:.2f}x < {VOL_MULT}x the 20-candle average")
+        fails.append(f"R3 {what[0]} {vr:.2f}x < {VOL_MULT}x the {what[1]}")
     cvd = cvd_estimate(md["m5"], md["session_start"]); facts["cvd_estimate"] = round(cvd)
     if d * cvd < 0:
         fails.append(f"R3 price-CVD divergence (estimated CVD {'negative' if d == 1 else 'positive'} on a {s['side']})")
@@ -425,11 +463,11 @@ def review(s, state, ref, events, now, gather=None):
             fails.append(f"R4 India VIX +{vix:.1f}% today without directional volume confirmation")
     # R5 structural stop, target, net R:R, size
     entry = s["entry"]
-    buf = STOP_BUF_ATR * a
+    buf = P["stop_buf_atr"] * a
     inval = s.get("inval") if s.get("inval") is not None else s["sl"]
     sl = inval - d * buf
     cost_key = {"EQ": "EQ", "BSE": "EQ", "INDEX": "FUT", "MCX": "MCX", "CRYPTO": "CRYPTO"}[seg]
-    cost = entry * COST_PCT[cost_key] / 100
+    cost = entry * P["cost"][cost_key] / 100
     plan = None
     if d * (entry - sl) <= 0:
         fails.append(f"R5 entry {entry:.6g} already beyond the structural stop {sl:.6g}")
@@ -441,8 +479,8 @@ def review(s, state, ref, events, now, gather=None):
             target, tname = tg[0]
             rr = (abs(target - entry) - cost) / (abs(entry - sl) + cost)
             facts.update(target_level=tname, net_rr=round(rr, 2))
-            if rr < MIN_RR:
-                fails.append(f"R5 net_risk_reward {rr:.2f} < {MIN_RR} (target {tname} {target:.6g})")
+            if rr < P["min_rr"]:
+                fails.append(f"R5 net_risk_reward {rr:.2f} < {P['min_rr']} (target {tname} {target:.6g})")
             unit, fx = 1.0, 1.0
             if seg == "INDEX":
                 unit = (ref.get("fut") or {}).get(key, {}).get("lot")
@@ -470,8 +508,8 @@ def review(s, state, ref, events, now, gather=None):
                                      f"{MAX_NOTIONAL_X[cost_key]:g}x capital")
                 else:
                     plan = {"entry": entry, "sl": sl, "target": target, "rr": rr, "qty": qty, "unit": unit,
-                            "fx": fx, "cost_pct": COST_PCT[cost_key], "risk_inr": qty * loss1, "target_name": tname}
-    return decide(s, fails, plan, facts, "")
+                            "fx": fx, "cost_pct": P["cost"][cost_key], "risk_inr": qty * loss1, "target_name": tname}
+    return decide(s, fails, plan, facts, "", P["min_rr"])
 
 
 def market_data(s, seg, ref, now):
@@ -483,7 +521,7 @@ def market_data(s, seg, ref, now):
     today = dt.datetime.fromtimestamp(now, IST).date()
     fut = (ref.get("fut") or {}).get(key, {}).get("key") if seg == "INDEX" else None
     book_key = fut or key                            # indices: spread and volume from the nearest future
-    keys = [key, book_key] + ([VIX_KEY] if seg in ("EQ", "INDEX") else [])
+    keys = [key, book_key] + ([VIX_KEY] if seg in ("EQ", "BSE", "INDEX") else [])
     q = full_quotes(keys)
     qk, qb = q.get(key) or {}, q.get(book_key) or {}
     dep = qb.get("depth") or {}
@@ -492,11 +530,17 @@ def market_data(s, seg, ref, now):
     daily = up_daily(key, today)
     md = {"last": qk.get("last_price"), "bid": bid, "ask": ask, "daily": daily,
           "m5": up_5min(book_key, today),
-          "session_start": dt.datetime.combine(today, dt.time(9, 0) if seg == "MCX" else dt.time(9, 15), IST).timestamp()}
-    if seg == "EQ":
+          "session_start": dt.datetime.combine(today, dt.time(9, 0) if seg == "MCX" else dt.time(9, 15), IST).timestamp(),
+          "day_volume": qb.get("volume")}
+    if fut:                                          # an index has no volume: its future's daily volume
+        try:
+            md["vol_daily"] = up_daily(fut, today)
+        except Exception as e:
+            print("risk: future daily volume failed", fut, repr(e))
+    if seg in ("EQ", "BSE"):
         last20 = daily[-20:]
         md["turnover_cr"] = sum(r[4] * r[5] for r in last20) / len(last20) / 1e7 if last20 else 0
-    if seg in ("EQ", "INDEX"):
+    if seg in ("EQ", "BSE", "INDEX"):
         v = q.get(VIX_KEY) or {}
         if v.get("last_price") and v.get("net_change") is not None:
             prev = v["last_price"] - v["net_change"]
@@ -511,7 +555,7 @@ def market_data(s, seg, ref, now):
     return md
 
 
-def decide(s, fails, plan, facts, extra):
+def decide(s, fails, plan, facts, extra, min_rr=MIN_RR):
     sym = s["name"]
     if fails or not plan:
         fails = fails or ["R5 no trade plan"]
@@ -528,7 +572,7 @@ def decide(s, fails, plan, facts, extra):
                "risk_manager_note": note}
         return out, None
     vr = facts.get("volume_ratio") or 0
-    conf = int(min(100, 50 + min(25, (plan["rr"] - MIN_RR) * 10) + min(25, (vr - VOL_MULT) * 10)))
+    conf = int(min(100, 50 + min(25, (plan["rr"] - min_rr) * 10) + min(25, (vr - VOL_MULT) * 10)))
     worry = (f"volume only {vr:.1f}x average" if vr < 2 else
              f"spread {facts['spread_pct']:.2f}%" if facts.get("spread_pct", 0) > MAX_SPREAD_PCT / 2 else
              f"target is the {plan['target_name']} at {plan['target']:.6g}")
@@ -542,9 +586,9 @@ def decide(s, fails, plan, facts, extra):
     return out, plan
 
 
-def log_decision(s, out, now):
+def log_decision(s, out, now, profile="intraday"):
     rec = {"time_ist": dt.datetime.fromtimestamp(now, IST).strftime("%Y-%m-%d %H:%M"), "key": s["key"],
-           "source": s["src"], "signal": s["kind"], "review": out}
+           "source": s["src"], "signal": s["kind"], "profile": profile, "review": out}
     with open(DECISIONS, "a") as f:
         f.write(json.dumps(rec) + "\n")
 
