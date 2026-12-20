@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
 CYCLE_RESERVE = 20      # each cycle's scripts must finish this many seconds before the next is due
-PAPER_SECONDS = 30      # kept at the end of each cycle for paper.py (after the scanners)
+PAPER_SECONDS = 45      # kept at the end of each cycle for paper.py (after the scanners)
 # Capped here, not only in the workflow: a job-level env: value wins over one written to GITHUB_ENV,
 # so the workflow's own cap did not apply. 330 min + a last cycle (up to ~10 min if a script hangs)
 # + setup and the state save stays inside the job's 350-minute timeout.
@@ -104,7 +104,8 @@ done_today = set()
 
 CHECKPOINT_MIN = int(os.environ.get("CHECKPOINT_MIN") or "30")
 STATE_FILES = ["state.json", "state_cur.json",      # small: alerts sent, crypto state, outbox
-               "paper.json", "paper_trades.csv"]     # paper trader: open positions, closed trades
+               "paper.json", "paper_trades.csv",     # paper trader: open positions, closed trades
+               "risk_decisions.jsonl", "risk_ref.json"]  # risk reviews, its reference data
 LEVELS_CACHE = "levels_cur.json"                     # ~1 MB on weekdays, rebuildable
 
 

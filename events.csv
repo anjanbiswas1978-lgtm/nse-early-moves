@@ -1,0 +1,7 @@
+# Scheduled events for the risk manager (risk.py): no trade is approved within 60 minutes of one.
+# time_ist (YYYY-MM-DD HH:MM), scope (ALL, NSE, MCX, CRYPTO, or an instrument name as the alerts show it), description
+# Examples:
+# 2027-02-01 11:00,ALL,Union Budget
+# 2027-02-06 10:00,NSE,RBI policy decision
+# 2027-01-14 15:30,RELIANCE,Quarterly results
+time_ist,scope,description

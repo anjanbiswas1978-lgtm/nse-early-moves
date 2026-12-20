@@ -150,7 +150,8 @@ def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr):
         order, d = "market", (-1 if side == "H" else 1)
     else:
         return                                       # NEAR / TOUCH: conditional, not traded
-    paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo)
+    inval = lvl if kind != "REJECTION" else (hi if side == "H" else lo)   # structural invalidation
+    paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo, lvl, inval)
 
 def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None):
     lv, atr = info.get("lv", {}), info.get("atr", 0)
