@@ -1,0 +1,2 @@
+id,source,name,key,side,kind,signal_ist,fill_ist,exit_ist,entry,sl,t1,t2,exit_price,result,r,pct
+6,HL current,CDCX:B-CYS_USDT,CDCX:B-CYS_USDT,short,REJECTION,2026-12-20 09:49,2026-12-20 09:49,2026-12-20 10:25,0.03519,0.041178,0.029202,0.023215,0.041178,SL,-1.003,-17.065
