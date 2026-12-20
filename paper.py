@@ -22,6 +22,12 @@ order flow, structure, option chain, events, net R:R >= 2.2, 1% risk sizing). An
 second, separate position with the reviewer's own stop, target and quantity, closed in full at the
 target or the stop (or the session end). Its results are shown next to the main book's.
 
+Swing book: the same signals reviewed by risk.py's swing profile (net R:R >= 3.0, BSE stocks allowed,
+daily volume, 24 h event window, wider structural stop). Approved trades are held for up to
+SWING_DAYS (10) days, then closed at that day's session end; a retest order still expires the same
+day. Indian positions are priced in market hours only (the first check of a day uses that day's
+high/low, so an overnight gap through the stop fills at the gap, not at the stop).
+
 Files: paper_signals.jsonl (written by the scanners, emptied here), paper.json (open positions,
 orders, Telegram outbox), paper_trades.csv (every closed trade). Telegram: one message per cycle
 with fills and exits (PAPER_NOTIFY=0 mutes it), and a daily summary after 23:40 IST.
@@ -42,6 +48,10 @@ CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)
 FIELDS = ["book", "id", "source", "name", "key", "side", "kind", "signal_ist", "fill_ist", "exit_ist",
           "entry", "sl", "t1", "t2", "exit_price", "result", "r", "pct", "qty", "pnl_inr"]
 RISK = os.getenv("PAPER_RISK", "1") == "1"          # the risk-approved book (risk.py)
+SWING = os.getenv("PAPER_SWING", "1") == "1"        # the swing book (risk.py, swing profile)
+SWING_DAYS = int(os.getenv("SWING_DAYS", "10"))
+BOOKS = {"risk": {"icon": "🛡", "title": "Risk-approved book (intraday, R:R >= 2.2)", "profile": "intraday", "on": RISK},
+         "swing": {"icon": "🧭", "title": "Swing book (R:R >= 3, held up to %d days)" % SWING_DAYS, "profile": "swing", "on": SWING}}
 SRC = {"cur": "HL current", "prev": "HL prev"}
 
 
@@ -98,12 +108,29 @@ def load_book():
         b = {}
     b.setdefault("open", []); b.setdefault("seq", 0); b.setdefault("outbox", [])
     b.setdefault("summary_date", ""); b.setdefault("skipped", {})
-    b.setdefault("risk_day", {"date": "", "taken": 0, "consec_losses": 0, "pnl_inr": 0.0})
+    for name in BOOKS:
+        b.setdefault(f"{name}_day", {"date": "", "taken": 0, "consec_losses": 0, "pnl_inr": 0.0})
     return b
 
 
 def is_risk(p):
-    return p.get("book") == "risk"
+    """A position of one of the reviewed books (risk / swing), sized and valued in rupees."""
+    return p.get("book") in BOOKS
+
+
+def tag(p):
+    return BOOKS[p["book"]]["icon"] + " " if is_risk(p) else ""
+
+
+def in_session(key, now):
+    """Indian positions are priced only while their market is open (crypto always)."""
+    v, t = venue(key), dt.datetime.fromtimestamp(now, IST)
+    if v == "CRYPTO":
+        return True
+    if t.weekday() > 4:
+        return False
+    m = t.hour * 60 + t.minute
+    return 540 <= m <= 1410 if v == "MCX" else 555 <= m <= 930
 
 
 def take_signals():
@@ -189,48 +216,65 @@ def pnl_inr(p):
 
 
 def risk_admit(book, signals, events, now):
-    """Review each signal (once per instrument per cycle) and open the approved ones in the risk book."""
+    """Review each signal (once per instrument per cycle) for every reviewed book and open the approved
+    ones. Market data is fetched once per signal and shared by the books' reviews."""
     import risk
     today = dt.datetime.fromtimestamp(now, IST).date()
-    day = book["risk_day"]
-    if day.get("date") != str(today):
-        day.update(date=str(today), taken=0, consec_losses=0, pnl_inr=0.0)
+    books = [n for n, b in BOOKS.items() if b["on"]]
+    for n in books:
+        day = book[f"{n}_day"]
+        if day.get("date") != str(today):
+            day.update(date=str(today), taken=0, consec_losses=0, pnl_inr=0.0)
     ref, evs, seen = risk.ref_data(today), risk.load_events(), set()
     for s in signals:
         if s["key"] in seen:
             continue
         seen.add(s["key"])
-        cb = close_by(s["key"], s["t"])
-        if CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
-            out, plan = risk.decide(s, ["R0 not reviewed: no time left in this cycle"], None, {}, "")
-        elif cb - s["t"] < LATE_MIN * 60 or now >= cb:
-            out, plan = risk.decide(s, ["R2 too close to the session end"], None, {}, "")
-        else:
-            state = dict(day, open=[p for p in book["open"] if is_risk(p)])
-            try:
-                out, plan = risk.review(s, state, ref, evs, now)
-            except Exception as e:
-                out, plan = risk.decide(s, [f"R0 review error ({type(e).__name__}: {str(e)[:80]})"], None, {}, "")
-        risk.log_decision(s, out, now)
-        print(f"risk: {s['name']} {s['side']} -> {out['decision']} {out['failed_rules'][:3]}")
-        if out["decision"] != "APPROVE":
-            continue
-        book["seq"] += 1; day["taken"] += 1
-        d = 1 if s["side"] == "long" else -1
-        p = {"book": "risk", "id": book["seq"], "src": s["src"], "key": s["key"], "name": s["name"],
-             "side": s["side"], "d": d, "kind": s["kind"], "order": s["order"], "entry": plan["entry"],
-             "sl0": plan["sl"], "sl": plan["sl"], "t1": plan["target"], "t2": plan["target"],
-             "t_sig": s["t"], "t_fill": None, "close_by": cb, "left": 1.0, "booked": [], "lp": s["entry"],
-             "dh": s.get("dh"), "dl": s.get("dl"), "ct": s["t"], "qty": plan["qty"], "unit": plan["unit"],
-             "fx": plan["fx"], "cost_pct": plan["cost_pct"]}
-        p["status"] = "open" if s["order"] == "market" else "pending"
-        if p["status"] == "open":
-            p["t_fill"] = s["t"]
-        events.append(f"🛡 APPROVED {'Long' if d == 1 else 'Short'} {p['name']} "
-                      f"{'@' if p['status'] == 'open' else 'limit @'} {fmt(p['entry'])} · SL {fmt(p['sl'])} · "
-                      f"target {fmt(p['t2'])} ({plan['target_name']}) · qty {fmt(p['qty'])} · "
-                      f"risk ₹{plan['risk_inr']:,.0f} · net R:R {plan['rr']:.2f}")
-        book["open"].append(p)
+        cache = {}
+
+        def gather(*a):                              # one fetch per signal, shared by the books
+            if "md" not in cache:
+                try:
+                    cache["md"] = risk.market_data(*a)
+                except Exception as e:
+                    cache["md"] = e
+            if isinstance(cache["md"], Exception):
+                raise cache["md"]
+            return cache["md"]
+        for n in books:
+            prof, day = BOOKS[n]["profile"], book[f"{n}_day"]
+            cb = close_by(s["key"], s["t"])          # today's session end
+            if CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
+                out, plan = risk.decide(s, ["R0 not reviewed: no time left in this cycle"], None, {}, "")
+            elif prof == "intraday" and (cb - s["t"] < LATE_MIN * 60 or now >= cb):
+                out, plan = risk.decide(s, ["R2 too close to the session end"], None, {}, "")
+            else:
+                state = dict(day, open=[p for p in book["open"] if p.get("book") == n])
+                try:
+                    out, plan = risk.review(s, state, ref, evs, now, gather=gather, profile=prof)
+                except Exception as e:
+                    out, plan = risk.decide(s, [f"R0 review error ({type(e).__name__}: {str(e)[:80]})"], None, {}, "")
+            risk.log_decision(s, out, now, prof)
+            print(f"risk {prof}: {s['name']} {s['side']} -> {out['decision']} {out['failed_rules'][:3]}")
+            if out["decision"] != "APPROVE":
+                continue
+            book["seq"] += 1; day["taken"] += 1
+            d = 1 if s["side"] == "long" else -1
+            hold = cb + (SWING_DAYS * 86400 if prof == "swing" else 0)
+            p = {"book": n, "id": book["seq"], "src": s["src"], "key": s["key"], "name": s["name"],
+                 "side": s["side"], "d": d, "kind": s["kind"], "order": s["order"], "entry": plan["entry"],
+                 "sl0": plan["sl"], "sl": plan["sl"], "t1": plan["target"], "t2": plan["target"],
+                 "t_sig": s["t"], "t_fill": None, "close_by": hold, "expire_by": cb, "left": 1.0, "booked": [],
+                 "lp": s["entry"], "dh": s.get("dh"), "dl": s.get("dl"), "ct": s["t"], "qty": plan["qty"],
+                 "unit": plan["unit"], "fx": plan["fx"], "cost_pct": plan["cost_pct"], "qday": str(today)}
+            p["status"] = "open" if s["order"] == "market" else "pending"
+            if p["status"] == "open":
+                p["t_fill"] = s["t"]
+            events.append(f"{tag(p)}APPROVED {prof} {'Long' if d == 1 else 'Short'} {p['name']} "
+                          f"{'@' if p['status'] == 'open' else 'limit @'} {fmt(p['entry'])} · SL {fmt(p['sl'])} · "
+                          f"target {fmt(p['t2'])} ({plan['target_name']}) · qty {fmt(p['qty'])} · "
+                          f"risk ₹{plan['risk_inr']:,.0f} · net R:R {plan['rr']:.2f}")
+            book["open"].append(p)
 
 
 def close(p, px, why, now, events, rows):
@@ -242,9 +286,9 @@ def close(p, px, why, now, events, rows):
     money = pnl_inr(p) if is_risk(p) else None
     if is_risk(p) and why == "T2":
         why = "target"
-    events.append(f"{'🛡 ' if is_risk(p) else ''}{icon} {p['name']} {p['side']} closed ({why}) @ {fmt(px)} → {r:+.2f}R"
+    events.append(f"{tag(p)}{icon} {p['name']} {p['side']} closed ({why}) @ {fmt(px)} → {r:+.2f}R"
                   + (f" (₹{money:+,.0f})" if money is not None else ""))
-    rows.append({"book": "risk" if is_risk(p) else "all", "qty": p.get("qty", ""),
+    rows.append({"book": p.get("book", "all"), "qty": p.get("qty", ""),
                  "pnl_inr": round(money, 2) if money is not None else "", "id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"], "side": p["side"],
                  "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": ist(p["t_fill"]),
                  "exit_ist": ist(now), "entry": round(p["entry"], 6), "sl": round(p["sl0"], 6),
@@ -261,13 +305,13 @@ def step(p, hi, lo, last, now, events, rows):
     if p["status"] == "pending":
         if hit_stop(p["entry"]):                                         # limit at the level filled
             p["status"], p["t_fill"] = "open", now
-            events.append(f"{'🛡 ' if is_risk(p) else ''}▶ {p['name']} {p['side']} retest filled @ {fmt(p['entry'])}")
+            events.append(f"{tag(p)}▶ {p['name']} {p['side']} retest filled @ {fmt(p['entry'])}")
             if hit_stop(p["sl"]):                                        # and the stop, same interval
                 close(p, p["sl"], "SL", now, events, rows)
             return
-        if now >= p["close_by"]:
-            events.append(f"{'🛡 ' if is_risk(p) else ''}⌛ {p['name']} {p['side']} retest order expired unfilled")
-            rows.append({"book": "risk" if is_risk(p) else "all", "qty": p.get("qty", ""), "pnl_inr": "",
+        if now >= p.get("expire_by", p["close_by"]):
+            events.append(f"{tag(p)}⌛ {p['name']} {p['side']} retest order expired unfilled")
+            rows.append({"book": p.get("book", "all"), "qty": p.get("qty", ""), "pnl_inr": "",
                          "id": p["id"], "source": SRC[p["src"]], "name": p["name"], "key": p["key"],
                          "side": p["side"], "kind": p["kind"], "signal_ist": ist(p["t_sig"]), "fill_ist": "",
                          "exit_ist": ist(now), "entry": p["entry"], "sl": p["sl0"], "t1": p["t1"], "t2": p["t2"],
@@ -306,10 +350,14 @@ def upstox_moves(ps):
         if not last:
             continue
         dh, dl = o.get("high") or last, o.get("low") or last
-        prev = p["lp"] if p.get("t_fill") and p["status"] == "open" else last
-        hi = max(last, prev, dh if p.get("dh") is not None and dh > p["dh"] else last)
-        lo = min(last, prev, dl if p.get("dl") is not None and dl < p["dl"] else last)
-        p["dh"], p["dl"] = dh, dl
+        today = str(dt.datetime.now(IST).date())
+        if p.get("qday", today) != today:            # first check of a new day (swing): the whole day so
+            hi, lo = max(last, dh), min(last, dl)    # far; yesterday's price is not a path into it (gap)
+        else:
+            prev = p["lp"] if p.get("t_fill") and p["status"] == "open" else last
+            hi = max(last, prev, dh if p.get("dh") is not None and dh > p["dh"] else last)
+            lo = min(last, prev, dl if p.get("dl") is not None and dl < p["dl"] else last)
+        p["dh"], p["dl"], p["qday"] = dh, dl, today
         out[p["id"]] = (hi, lo, last)
     return out
 
@@ -340,8 +388,8 @@ def summary(book, day):
     rows = []
     if os.path.exists(LOG):
         rows = [r for r in csv.DictReader(open(LOG)) if r["result"] != "expired"]
-    rrows = [r for r in rows if r.get("book") == "risk"]
-    rows = [r for r in rows if r.get("book") != "risk"]
+    brows = {n: [r for r in rows if r.get("book") == n] for n in BOOKS}
+    rows = [r for r in rows if r.get("book") not in BOOKS]
     today = [r for r in rows if r["exit_ist"].startswith(day)]
     tot = lambda rs: sum(float(r["r"]) for r in rs)
     lines = [f"📒 Paper trading summary {day}"]
@@ -365,22 +413,24 @@ def summary(book, day):
     if rows:
         w = sum(float(r["r"]) > 0.05 for r in rows)
         lines.append(f"Since start: {len(rows)} trades, win rate {w / len(rows) * 100:.0f}%, net {tot(rows):+.2f}R")
-    if RISK:
-        lines += [""] + risk_summary(book, day, rrows)
+    for n, b in BOOKS.items():
+        if b["on"]:
+            lines += [""] + risk_summary(book, day, brows[n], n)
     return "\n".join(lines)
 
 
-def risk_summary(book, day, rows):
+def risk_summary(book, day, rows, name="risk"):
     import collections
     money = lambda rs: sum(float(r["pnl_inr"] or 0) for r in rs)
     today = [r for r in rows if r["exit_ist"].startswith(day)]
-    lines = ["🛡 Risk-approved book"]
+    lines = [f"{BOOKS[name]['icon']} {BOOKS[name]['title']}"]
     dec = []
     try:
         dec = [json.loads(l) for l in open("risk_decisions.jsonl")]
     except FileNotFoundError:
         pass
-    dec = [x for x in dec if x["time_ist"].startswith(day)]
+    dec = [x for x in dec if x["time_ist"].startswith(day)
+           and x.get("profile", "intraday") == BOOKS[name]["profile"]]
     ok = sum(x["review"]["decision"] == "APPROVE" for x in dec)
     lines.append(f"Reviewed {len(dec)} signals: {ok} approved, {len(dec) - ok} rejected")
     def rule(f):                                     # the rule's name: words up to the first number
@@ -396,7 +446,7 @@ def risk_summary(book, day, rows):
     if today:
         w = sum(float(r["r"]) > 0.05 for r in today)
         lines.append(f"Closed {len(today)}: {w} won · net {sum(float(r['r']) for r in today):+.2f}R · ₹{money(today):+,.0f}")
-    op = [p for p in book["open"] if is_risk(p) and p["status"] != "closed"]
+    op = [p for p in book["open"] if p.get("book") == name and p["status"] != "closed"]
     if op:
         lines.append(f"Still open: {len(op)} (" + ", ".join(p["name"] for p in op) + ")")
     if rows:
@@ -416,13 +466,13 @@ def main():
     signals = sorted(take_signals(), key=lambda s: s["t"])
     for s in signals:
         admit(book, s, events, now)
-    if RISK and signals:
+    if (RISK or SWING) and signals:
         try:
             risk_admit(book, signals, events, now)
         except Exception as e:                       # the main book carries on regardless
             print("paper: risk review failed:", repr(e))
     live = [p for p in book["open"] if p["status"] != "closed"]
-    eq = [p for p in live if venue(p["key"]) != "CRYPTO"]
+    eq = [p for p in live if venue(p["key"]) != "CRYPTO" and in_session(p["key"], now)]
     moves = {}
     if eq:
         try:
@@ -446,12 +496,13 @@ def main():
             hi, lo, last = moves[p["id"]]
             p["lp"] = last
             step(p, hi, lo, last, now, events, rows)
-        elif now >= p["close_by"] + 1800:            # no price for 30 min after the close: use the last known
+        elif now >= (p.get("expire_by", p["close_by"]) if p["status"] == "pending" else p["close_by"]) + 1800:
+            # no price 30 min after the close / order expiry (market shut, data down): use the last known
             step(p, p["lp"], p["lp"], p["lp"], now, events, rows)
     book["open"] = [p for p in book["open"] if p["status"] != "closed"]
-    day = book["risk_day"]
-    for r in rows:                                   # risk book circuit breaker: today's results
-        if r["book"] == "risk" and r["result"] != "expired":
+    for r in rows:                                   # reviewed books' circuit breakers: today's results
+        if r["book"] in BOOKS and r["result"] != "expired":
+            day = book[f"{r['book']}_day"]
             if day.get("date") != str(dt.datetime.now(IST).date()):
                 day.update(date=str(dt.datetime.now(IST).date()), taken=0, consec_losses=0, pnl_inr=0.0)
             day["pnl_inr"] += float(r["pnl_inr"] or 0)
