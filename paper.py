@@ -233,6 +233,8 @@ def risk_admit(book, signals, events, now):
         cache = {}
 
         def gather(*a):                              # one fetch per signal, shared by the books
+            if "md" not in cache and CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
+                raise TimeoutError("no time left in this cycle")
             if "md" not in cache:
                 try:
                     cache["md"] = risk.market_data(*a)
@@ -244,9 +246,7 @@ def risk_admit(book, signals, events, now):
         for n in books:
             prof, day = BOOKS[n]["profile"], book[f"{n}_day"]
             cb = close_by(s["key"], s["t"])          # today's session end
-            if CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
-                out, plan = risk.decide(s, ["R0 not reviewed: no time left in this cycle"], None, {}, "")
-            elif prof == "intraday" and (cb - s["t"] < LATE_MIN * 60 or now >= cb):
+            if prof == "intraday" and (cb - s["t"] < LATE_MIN * 60 or now >= cb):
                 out, plan = risk.decide(s, ["R2 too close to the session end"], None, {}, "")
             else:
                 state = dict(day, open=[p for p in book["open"] if p.get("book") == n])
