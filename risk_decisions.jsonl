@@ -4922,3 +4922,7 @@
 {"time_ist": "2026-12-21 22:33", "key": "MCX_FO|581721", "source": "prev", "signal": "REJECTION Prev Month Low", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580378", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580378", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 23:03", "key": "MCX_FO|581721", "source": "prev", "signal": "REJECTION Prev Month Low", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 23:03", "key": "MCX_FO|581721", "source": "prev", "signal": "REJECTION Prev Month Low", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 23:08", "key": "CDCX:B-SAFE_USDT", "source": "cur", "signal": "BREAKDOWN", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 23:08", "key": "CDCX:B-SAFE_USDT", "source": "cur", "signal": "BREAKDOWN", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
