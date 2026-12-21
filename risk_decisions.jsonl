@@ -4914,3 +4914,11 @@
 {"time_ist": "2026-12-21 21:48", "key": "MCX_FO|580378", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-21 21:48", "key": "CDCX:B-FRAX_USDT", "source": "cur", "signal": "REJECTION", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-21 21:48", "key": "CDCX:B-FRAX_USDT", "source": "cur", "signal": "REJECTION", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:18", "key": "DELTA:BTWUSD", "source": "cur", "signal": "REJECTION", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:18", "key": "DELTA:BTWUSD", "source": "cur", "signal": "REJECTION", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580377", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580377", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|581721", "source": "prev", "signal": "REJECTION Prev Month Low", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|581721", "source": "prev", "signal": "REJECTION Prev Month Low", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580378", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-21 22:33", "key": "MCX_FO|580378", "source": "prev", "signal": "REJECTION Prev Week High", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
