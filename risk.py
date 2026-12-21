@@ -63,6 +63,7 @@ COST_PCT = {"EQ": float(os.getenv("RISK_COST_EQ", "0.12")), "FUT": float(os.gete
             "MCX": float(os.getenv("RISK_COST_MCX", "0.06")), "CRYPTO": float(os.getenv("RISK_COST_CRYPTO", "0.12"))}
 NOISE = (((9, 15), (9, 30)), ((12, 30), (13, 45)))
 REF, DECISIONS, EVENTS = "risk_ref.json", "risk_decisions.jsonl", "events.csv"
+REF_VERSION = 2              # bump when ref_data's contents change, to rebuild a copy made today
 PROFILES = {
     "intraday": {"min_rr": MIN_RR, "stop_buf_atr": STOP_BUF_ATR, "cost": COST_PCT, "noise": NOISE,
                  "universe": True, "volume": "5m", "event_min": EVENT_MIN, "max_open": None},
@@ -134,9 +135,9 @@ def ref_data(today):
         old = json.load(open(REF))
     except Exception:
         old = {}
-    if old.get("date") == str(today):
+    if old.get("date") == str(today) and old.get("version") == REF_VERSION:
         return old
-    new = dict(old, date=str(today))
+    new = dict(old, date=str(today), version=REF_VERSION)
     try:
         import hl_current
         now_ms = time.time() * 1000
@@ -150,7 +151,11 @@ def ref_data(today):
                         fut[u] = {"key": i["instrument_key"], "expiry": i["expiry"], "lot": i.get("lot_size") or 1}
         for i in hl_current.load("MCX"):
             if i.get("segment") == "MCX_FO" and i.get("instrument_type") == "FUT":
-                lots[i["instrument_key"]] = (i.get("lot_size") or 1) * (i.get("qty_multiplier") or 1)
+                # Units per lot. Upstox gives most MCX futures lot_size == qty_multiplier, both already
+                # the lot in units (NATURALGAS 1250 and 1250, COPPER 2500 and 2500): multiplying them
+                # made one lot 1250x too big. Only a multiplier that differs scales the lot.
+                ls, qm = i.get("lot_size") or 1, i.get("qty_multiplier") or 1
+                lots[i["instrument_key"]] = ls if ls == qm else ls * qm
         new.update(fno=sorted(fno), fut={u: {"key": v["key"], "lot": v["lot"]} for u, v in fut.items()}, mcx_lots=lots)
     except Exception as e:
         print("risk: instrument reference data failed, keeping the last copy:", repr(e))
@@ -610,13 +615,15 @@ def decide(s, fails, plan, facts, extra, min_rr=MIN_RR):
 
 
 def log_decision(s, out, now, profile="intraday"):
+    if out["decision"] != "APPROVE":   # a rejection's plan is all nulls: keep the log small (it is committed)
+        out = {"decision": out["decision"], "failed_rules": out["failed_rules"]}
     rec = {"time_ist": dt.datetime.fromtimestamp(now, IST).strftime("%Y-%m-%d %H:%M"), "key": s["key"],
            "source": s["src"], "signal": s["kind"], "profile": profile, "review": out}
     with open(DECISIONS, "a") as f:
         f.write(json.dumps(rec) + "\n")
 
 
-def prune_decisions(keep_days=30):
+def prune_decisions(keep_days=7):
     try:
         cut = (dt.datetime.now(IST) - dt.timedelta(days=keep_days)).strftime("%Y-%m-%d")
         lines = [l for l in open(DECISIONS) if json.loads(l)["time_ist"] >= cut]
