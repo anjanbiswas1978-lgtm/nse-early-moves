@@ -212,10 +212,14 @@ def up_5min(key, today):
     if prev:
         last_day = max(x[0][:10] for x in prev)
         prev = [x for x in prev if x[0][:10] == last_day]
-    rows = sorted((dt.datetime.fromisoformat(x[0]).timestamp(), x[1], x[2], x[3], x[4], x[5] or 0)
-                  for x in prev + today_c)          # the API returns newest first
+    return to_5min((dt.datetime.fromisoformat(x[0]).timestamp(), x[1], x[2], x[3], x[4], x[5] or 0)
+                   for x in prev + today_c)         # the API returns newest first
+
+
+def to_5min(rows):
+    """5-minute candles from (time, open, high, low, close, volume) 1-minute rows."""
     out = []
-    for t, o, h, l, c, v in rows:
+    for t, o, h, l, c, v in sorted(rows):
         s = int(t // 300 * 300)
         if out and out[-1][0] == s:
             b = out[-1]
@@ -228,6 +232,7 @@ def up_5min(key, today):
 def crypto_data(key):
     import hl_current
     now = int(time.time())
+    day_vol = None
     if key.startswith("DELTA:"):
         sym = key[6:]
         t = requests.get(f"{hl_current.DELTA}/v2/tickers/{sym}", timeout=20).json()["result"]
@@ -268,8 +273,13 @@ def crypto_data(key):
             raise ValueError(f"CoinDCX {iv} candles: {str(body)[:120]}")
         conv = lambda r: (int(r["time"]) // 1000, float(r["open"]), float(r["high"]), float(r["low"]),
                           float(r["close"]), float(r.get("volume") or 0))
-        daily = [conv(r) for r in cd("1d", 800)]
-        m5 = [conv(r) for r in cd("5m", 360)]
+        raw_daily = [conv(r) for r in cd("1d", 800)]
+        # CoinDCX futures refuse 5m candles (422 BFF-SO-004); 1m works, so build 5m from up to
+        # 1000 one-minute candles (about 16 hours).
+        m5 = to_5min(conv(r) for r in cd("1m", 1000))
+        today0 = dt.datetime.combine(dt.datetime.now(UTC).date(), dt.time(), UTC).timestamp()
+        day_vol = sum(r[5] for r in raw_daily if r[0] >= today0)   # today's daily candle, not the 16 h window
+        daily = raw_daily
         turnover_usd = None
     today = dt.datetime.now(UTC).date()
     daily = sorted((dt.datetime.fromtimestamp(r[0], UTC).date(),) + r[1:] for r in daily)
@@ -278,8 +288,9 @@ def crypto_data(key):
         last = daily[-20:]
         turnover_usd = sum(r[4] * r[5] for r in last) / len(last) if last else 0
     start = dt.datetime.combine(today, dt.time(), UTC).timestamp()
+    day_volume = day_vol or sum(r[5] for r in m5 if r[0] >= start)
     return {"bid": bid, "ask": ask, "turnover_cr": turnover_usd * USDINR / 1e7, "daily": daily,
-            "m5": sorted(m5), "session_start": start, "day_volume": sum(r[5] for r in m5 if r[0] >= start)}
+            "m5": sorted(m5), "session_start": start, "day_volume": day_volume}
 
 
 def option_wall(key, entry, d):
