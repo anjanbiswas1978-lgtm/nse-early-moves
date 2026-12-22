@@ -1,0 +1,57 @@
+name: backtest
+# First-hour week high/low breakout backtest (backtest/daily.py). Started by HL live on weekdays at
+# 15:45-17:00 IST (hl_loop.py DAILY); run it by hand with a past date to add a missed day.
+on:
+  workflow_dispatch:
+    inputs:
+      # reaches the shell only as $DAY (env:), checked to be a date
+      day:
+        description: "Day to backtest, YYYY-MM-DD (empty = today, IST)"
+        required: false
+        default: ""
+
+concurrency:
+  group: backtest
+  cancel-in-progress: false
+
+permissions:
+  contents: write     # commits backtest/daily_stats.json
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      DAY: ${{ github.event.inputs.day }}
+      # HL live drops to 500 calls / 30 min from 15:45 to 17:30 IST (hl_loop.py BUDGETS)
+      UPSTOX_BUDGET_30M: "1300"
+      UPSTOX_BUDGET_1M: "200"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # past days read state_cur.json / levels_cur.json from history
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Backtest
+        run: |
+          case "$DAY" in ''|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) echo "day must be YYYY-MM-DD"; exit 1;; esac
+          python backtest/daily.py $DAY
+      - name: Save stats
+        run: |
+          git config user.name "HL-bot"
+          git config user.email "hl-bot@users.noreply.github.com"
+          git add backtest/daily_stats.json 2>/dev/null || exit 0
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -q -m "backtest stats [skip ci]"
+          for i in 1 2 3 4; do
+            git pull -q --rebase -X theirs --autostash && git push -q && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          echo "stats push failed"; exit 1

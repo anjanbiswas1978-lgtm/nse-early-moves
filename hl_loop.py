@@ -29,6 +29,7 @@ DAILY = [
     ("hl-levels.yml", {}, (6, 30), (7, 45)),     # ends (50-min cap) before the 09:00 open
     ("scan.yml", {"session": "MCX"}, (8, 40), (10, 0)),
     ("scan.yml", {"session": "EQ"}, (8, 40), (10, 15)),
+    ("backtest.yml", {}, (15, 45), (17, 0)),     # first-hour breakout backtest, after the close
 ]
 
 
@@ -37,11 +38,13 @@ DAILY = [
 #   06:25-09:00  pre-market: HL live barely calls Upstox; HL levels (dispatched 06:30) gets 1600
 #   09:00-10:35  market + early-moves EQ (550) and MCX (250)
 #   10:35-15:45  market
+#   15:45-17:30  MCX evening + the first-hour backtest (dispatched 15:45, gets 1300)
 #   otherwise    HL live alone (MCX evening, nights, weekends)
 BUDGETS = [
     (((6, 25), (9, 0)), {"UPSTOX_BUDGET_30M": "300", "UPSTOX_BUDGET_1M": "100"}),
     (((9, 0), (10, 35)), {"UPSTOX_BUDGET_30M": "1100", "UPSTOX_BUDGET_1M": "220"}),
     (((10, 35), (15, 45)), {"UPSTOX_BUDGET_30M": "1700", "UPSTOX_BUDGET_1M": "400"}),
+    (((15, 45), (17, 30)), {"UPSTOX_BUDGET_30M": "500", "UPSTOX_BUDGET_1M": "150"}),   # + backtest 1300
 ]
 BUDGET_FREE = {"UPSTOX_BUDGET_30M": "1800", "UPSTOX_BUDGET_1M": "450"}
 
