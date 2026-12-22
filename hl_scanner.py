@@ -596,6 +596,8 @@ def scan_mode():
     alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
     lines = [f"📊 Week/Month H-L scan  {n:%d-%b %H:%M} IST"]
     cur_lv = shared_levels(today)                    # hl_current's: current week H/L and 4h candles
+    po = load_json("state_cur.json", {})              # hl_current's pre-open sentiment for today
+    po = (po.get("preopen") or {}).get("sentiment") if po.get("date") == str(today) else None
     h4cache, h4left, short = state.setdefault("h4", {}), [H4_FETCH_MAX], []
 
     def uget(url):
@@ -635,8 +637,10 @@ def scan_mode():
                                  + f" | T1 {fmt(t1)} | T2 {fmt(t2)}"
                                  + ("".join(f", {fmt(v)} ({nm_})" for nm_, v in cands[1:]).replace(", ", " | alt SL ", 1)
                                     if cands and len(cands) > 1 else ""))
-                    short.append((risk / ltp * 100, f"{lv['sym']} {'Long' if d == 1 else 'Short'} ₹{fmt(ltp)} SL {fmt(sl)}"
-                                  + (f" ({cands[0][0]})" if cands else "")))
+                    against = bool(po) and (po == "bullish") != (d == 1)
+                    mark = ("⚠️ " if against else "✅ ") if po else ""
+                    short.append((risk / ltp * 100, f"{mark}{lv['sym']} {'Long' if d == 1 else 'Short'} ₹{fmt(ltp)} SL {fmt(sl)}"
+                                  + (f" ({cands[0][0]})" if cands else ""), against))
                     paper.signal("prev", k, lv["sym"], "long" if side == "H" else "short", ltp, sl, t1, t2,
                                  f"BREAK {LEVEL_NAMES[name]}", "market", dh, dl, lvl, lvl)
         for name, side, start, b, wick in rj:
@@ -662,7 +666,7 @@ def scan_mode():
                              f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl, lvl, h_ if side == "H" else l_)
     top = stops.shortlist(short)
     if top:
-        lines[1:1] = top
+        lines[1:1] = ([f"Pre-open: {'🟢 Bullish' if po == 'bullish' else '🔴 Bearish'}"] if po else []) + top
     tg("\n".join(lines))
     save_json(STATE_FILE, state)
 
