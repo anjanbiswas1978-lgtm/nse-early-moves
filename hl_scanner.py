@@ -36,6 +36,7 @@ import requests
 import market_day
 import paper
 import stops
+import flow
 import upstox_rl
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -49,6 +50,7 @@ TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
 BREAK_BUF_PCT = float(os.environ.get("BREAK_BUF_PCT", "0.10"))  # price must clear the level by this %
 SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
 H4_FETCH_MAX = int(os.environ.get("H4_FETCH_MAX", "40"))   # 4h-candle downloads per scan for BREAK stops
+FLOW_FETCH_MAX = int(os.environ.get("FLOW_FETCH_MAX", "20"))  # 1-minute candle downloads per scan for delta/CVD
 MIN_PRICE = float(os.environ.get("MIN_PRICE", "20"))   # cash stocks below this price are left out (as hl_current)
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
@@ -598,7 +600,7 @@ def scan_mode():
     cur_lv = shared_levels(today)                    # hl_current's: current week H/L and 4h candles
     po = load_json("state_cur.json", {})              # hl_current's pre-open sentiment for today
     po = (po.get("preopen") or {}).get("sentiment") if po.get("date") == str(today) else None
-    h4cache, h4left, short = state.setdefault("h4", {}), [H4_FETCH_MAX], []
+    h4cache, h4left, short, breaks = state.setdefault("h4", {}), [H4_FETCH_MAX], [], []
 
     def uget(url):
         r = get(url)
@@ -637,6 +639,10 @@ def scan_mode():
                                  + f" | T1 {fmt(t1)} | T2 {fmt(t2)}"
                                  + ("".join(f", {fmt(v)} ({nm_})" for nm_, v in cands[1:]).replace(", ", " | alt SL ", 1)
                                     if cands and len(cands) > 1 else ""))
+                    vol = (quotes.get(k) or {}).get("volume")
+                    breaks.append({"i": len(lines), "key": k, "sym": lv["sym"], "d": d, "ltp": ltp, "vol": vol,
+                                   "rvol": flow.rvol(k, vol, (cur_lv.get(k) or {}).get("av"), n)})
+                    lines.append("")                    # volume / delta line, filled in below
                     against = bool(po) and (po == "bullish") != (d == 1)
                     mark = ("⚠️ " if against else "✅ ") if po else ""
                     short.append((risk / ltp * 100, f"{mark}{lv['sym']} {'Long' if d == 1 else 'Short'} ₹{fmt(ltp)} SL {fmt(sl)}"
@@ -664,6 +670,24 @@ def scan_mode():
                 # stay where the alert puts them, so a fill already past T1 or the stop is not taken
                 paper.signal("prev", k, lv["sym"], "short" if side == "H" else "long", ltp, sl, t1, t2,
                              f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl, lvl, h_ if side == "H" else l_)
+    left = FLOW_FETCH_MAX                            # delta / CVD for the highest-RVOL breaks
+    for b in sorted(breaks, key=lambda b: -(b["rvol"] or 0)):
+        f = {"vol": b["vol"], "rvol": b["rvol"]}
+        if left > 0 and b["vol"]:
+            left -= 1
+            try:
+                f["delta"], f["cvd"] = flow.delta_cvd(flow.upstox_candles(b["key"], uget, API, today), n)
+            except Exception as e:
+                print("1m candles failed:", b["sym"], repr(e)[:80])
+        b["flow"], ln = f, flow.line(f)
+        lines[b["i"]] = f"    {ln}" if ln else None
+    lines = [x for x in lines if x is not None]
+    hot = flow.shortlist([(b["rvol"], f"{b['sym']} {'Long' if b['d'] == 1 else 'Short'} ₹{fmt(b['ltp'])}"
+                           + (f" Δ{flow.RECENT_MIN}m {flow.signed(b['flow']['delta'])} CVD {flow.signed(b['flow']['cvd'])}"
+                              if b["flow"].get("cvd") is not None else ""),
+                           flow.confirms(b["flow"], b["d"])) for b in breaks])
+    if hot:
+        lines[1:1] = hot + [""]
     top = stops.shortlist(short)
     if top:
         lines[1:1] = ([f"Pre-open: {'🟢 Bullish' if po == 'bullish' else '🔴 Bearish'}"] if po else []) + top
