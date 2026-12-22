@@ -10,13 +10,17 @@ Alert kinds (ATR = 14-day average true range from daily candles):
              range >= 0.5 ATR, pullback from the extreme >= 0.3 ATR
   BREAKOUT / BREAKDOWN  price beyond the level by >= 0.1 ATR
 Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural level is shown.
-  Breakout: SL = level -/+ 0.25 ATR (at least 0.5 ATR, at most 1.5 ATR from entry);
-            if price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
+  Breakout / breakdown (see stops.py): SL = the nearest of week low, month low and the latest 4h
+            candle low, - 1 point (breakdown: highs + 1 point); the others are shown as "alt SL".
+            Without any, SL = level -/+ 0.25 ATR (0.5-1.5 ATR from entry).
+            If price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
+  Each message starts with the breakouts / breakdowns whose stop is nearest (smallest risk).
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
 import upstox_rl
 import paper
 import market_day
+import stops
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -42,6 +46,7 @@ COINDCX_TOP = int(os.getenv("COINDCX_TOP", "60"))
 CASH = os.getenv("CASH", "1") == "1"
 CRYPTO = os.getenv("CRYPTO", "1") == "1"
 DRY = os.getenv("DRY_RUN") == "1"
+H4_FETCH_MAX = int(os.getenv("H4_FETCH_MAX", "40"))   # 4h-candle downloads per run for alert stops
 HIST_DAYS = 80
 RANK = {"NEAR": 1, "TOUCH": 2, "REJECTION": 3, "BREAKOUT": 3, "BREAKDOWN": 3}
 NAMES = {"WH": "Week High", "WL": "Week Low", "MH": "Month High", "ML": "Month Low",
@@ -86,14 +91,21 @@ def mk(entry, sl, d):
     r = abs(entry - sl)
     return entry, sl, entry + d * r, entry + d * 2 * r
 
-def breakout_plan(side, lvl, last, atr):
+def breakout_plan(side, lvl, last, atr, lv=None, h4=None, pt=1.0, buf="1"):
+    """Returns (entry, sl, t1, t2), tag, stop candidates [(name, stop)] nearest first (None when the
+    ATR stop is used). Stops: see stops.py."""
     d = 1 if side == "H" else -1
-    if abs(last - lvl) > atr:                       # extended: don't chase, plan a retest of the level
-        return mk(lvl, lvl - d * 0.5 * atr, d), "extended - wait retest"
+    extended = abs(last - lvl) > atr                 # don't chase, plan a retest of the level
+    entry, tag = (lvl, "extended - wait retest") if extended else (last, "")
+    got = stops.plan(d, entry, stops.stop_levels(lv or {}, d), h4, pt, buf)
+    if got:
+        return got[0], tag, got[1]
+    if extended:
+        return mk(lvl, lvl - d * 0.5 * atr, d), tag, None
     sl = lvl - d * 0.25 * atr
     sl = min(sl, last - 0.5 * atr) if d == 1 else max(sl, last + 0.5 * atr)
     sl = max(sl, last - 1.5 * atr) if d == 1 else min(sl, last + 1.5 * atr)
-    return mk(last, sl, d), ""
+    return mk(last, sl, d), tag, None
 
 def reject_plan(side, lvl, entry, hi, lo, atr):
     if side == "H":                                  # short from resistance
@@ -107,28 +119,35 @@ def next_level(lv, entry, d, atr):
     c = [(NAMES[k], v) for k, v in lv.items() if d * (v - entry) > 0.25 * atr]
     return min(c, key=lambda x: abs(x[1] - entry)) if c else None
 
-def plan_line(arrow, word, trig, plan, tag, lv, atr):
+def plan_line(arrow, word, trig, plan, tag, lv, atr, cands=None):
     entry, sl, t1, t2 = plan
     d = 1 if t1 > entry else -1
     nx = next_level(lv, entry, d, atr)
-    s = f"   {arrow} {word} {fmt(trig)} | SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}"
+    s = f"   {arrow} {word} {fmt(trig)} | SL {fmt(sl)}" + (f" ({cands[0][0]})" if cands else "")
+    s += f" | T1 {fmt(t1)} | T2 {fmt(t2)}"
+    if cands and len(cands) > 1: s += " | alt SL " + ", ".join(f"{fmt(v)} ({n})" for n, v in cands[1:])
     if nx: s += f" | next {nx[0]} {fmt(nx[1])}"
     return s + (f" [{tag}]" if tag else "")
 
-def render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur):
-    side = nm[1]
+def render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp=None, label="", short=None):
+    """sp = stop inputs for breakouts: {"h4": latest 4h candle or None, "pt": 1 point, "buf": its text}."""
+    side, sp = nm[1], sp or {}
     out = [f" {ICON[kind]} {kind} {NAMES[nm]} (so far) {fmt(lvl)} ({(last / lvl - 1) * 100:+.2f}%)"]
     if kind in ("BREAKOUT", "BREAKDOWN"):
-        p, tag = breakout_plan(side, lvl, last, atr)
-        out.append(plan_line("▲" if side == "H" else "▼", "Long @" if side == "H" else "Short @", p[0], p, tag, lv, atr))
+        p, tag, cands = breakout_plan(side, lvl, last, atr, lv, **sp)
+        out.append(plan_line("▲" if side == "H" else "▼", "Long @" if side == "H" else "Short @", p[0], p, tag, lv, atr, cands))
+        if short is not None and p[0]:
+            short.append((abs(p[0] - p[1]) / p[0] * 100,
+                          f"{label} {'Long' if side == 'H' else 'Short'} {cur}{fmt(p[0])} SL {fmt(p[1])}"
+                          + (f" ({cands[0][0]})" if cands else "") + (f" [{tag}]" if tag else "")))
     elif kind == "REJECTION":
         p, tag = reject_plan(side, lvl, last, hi, lo, atr)
         out.append(plan_line("▼" if side == "H" else "▲", "Short @" if side == "H" else "Long @", p[0], p, tag, lv, atr))
     else:                                            # NEAR / TOUCH: conditional triggers both ways
         d = 1 if side == "H" else -1
         trig = lvl + d * 0.1 * atr
-        bp, btag = breakout_plan(side, lvl, trig, atr)
-        out.append(plan_line("▲" if side == "H" else "▼", "If > " if side == "H" else "If < ", trig, bp, btag, lv, atr))
+        bp, btag, bc = breakout_plan(side, lvl, trig, atr, lv, **sp)
+        out.append(plan_line("▲" if side == "H" else "▼", "If > " if side == "H" else "If < ", trig, bp, btag, lv, atr, bc))
         rp, rtag = reject_plan(side, lvl, lvl, hi, lo, atr)
         out.append(plan_line("▼" if side == "H" else "▲", "If rejects @", lvl, rp, rtag, lv, atr))
     return "\n".join(out)
@@ -139,11 +158,11 @@ def should_send(sent, sig, kind):
     if kind in done: return False
     return RANK[kind] >= max((RANK[k] for k in done), default=0)
 
-def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr):
+def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr, lv=None, sp=None):
     """Hand the firm trade of an alert (the plan render() shows) to the paper trader."""
     side = nm[1]
     if kind in ("BREAKOUT", "BREAKDOWN"):
-        p, tag = breakout_plan(side, lvl, last, atr)
+        p, tag, _ = breakout_plan(side, lvl, last, atr, lv, **(sp or {}))
         order, d = ("limit" if tag else "market"), (1 if side == "H" else -1)
     elif kind == "REJECTION":
         p, _ = reject_plan(side, lvl, last, hi, lo, atr)
@@ -153,10 +172,13 @@ def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr):
     inval = lvl if kind != "REJECTION" else (hi if side == "H" else lo)   # structural invalidation
     paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo, lvl, inval)
 
-def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None):
+def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, short=None):
+    """h4(fetch) -> the latest 4h candle for this instrument (fetch=False: only if already known)."""
     lv, atr = info.get("lv", {}), info.get("atr", 0)
     if not lv or atr <= 0: return
     out, merged = [], {}
+    pt = stops.point(key or label, last)
+    buf = "0.05%" if str(key or label).startswith(CRYPTO_PREFIXES) else "1"
     for nm in ("WH", "WL", "MH", "ML"):
         lvl = lv.get(nm)
         if lvl is None: continue
@@ -170,8 +192,13 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None):
                 out[i] = out[i].replace("\n", f"\n   (also rejected {NAMES[nm]} {fmt(lvl)})\n", 1)
                 continue
             if kind == "REJECTION": merged[(kind, nm[1])] = len(out)
-            out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur))
-            try: paper_trade(key or label, label, kind, nm, lvl, last, hi, lo, atr)
+            sp = None
+            if kind != "REJECTION":
+                try: h = h4(kind in ("BREAKOUT", "BREAKDOWN")) if h4 else None
+                except Exception as e: print("4h candle failed:", label, repr(e)[:100]); h = None
+                sp = {"h4": h, "pt": pt, "buf": buf}
+            out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp, label, short))
+            try: paper_trade(key or label, label, kind, nm, lvl, last, hi, lo, atr, lv, sp)
             except Exception as e: print("paper trade not recorded:", repr(e))   # never stops alerts
     if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
 
@@ -311,6 +338,8 @@ def build_levels(st, today):
         try:
             st["levels"][k] = analyze(up_daily(k, today), today)
             fails.pop(k, None); streak = 0
+            try: st["levels"][k]["h4"] = stops.prev_day_h4(k, today, uget, UP)   # for alert stops
+            except Exception as e: print(f"levels: {k} 4h candle failed ({repr(e)[:60]}), fetched at alert time")
         except requests.HTTPError as e:
             code = e.response.status_code if e.response is not None else None
             if code == 429: print("rate limited, will resume"); break
@@ -365,7 +394,23 @@ def cdcx_candles(pair):
     r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": pair, "interval": "1d", "limit": HIST_DAYS}, timeout=30).json()
     return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
 
-def scan_crypto(now_utc, sent, lines, resume=None):
+def crypto_h4(label, sym, now_utc):
+    """Latest completed 4h candle (UTC-aligned) {"H", "L", "at"} from Delta / CoinDCX."""
+    end = int(now_utc.timestamp())
+    if label.startswith("DELTA:"):
+        r = requests.get(f"{DELTA}/v2/history/candles", params={"symbol": sym, "resolution": "4h",
+                         "start": end - 3 * 86400, "end": end}, timeout=30).json()["result"]
+        c = [(int(x["time"]), float(x["high"]), float(x["low"])) for x in r]
+    else:
+        r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": sym, "interval": "4h", "limit": 6},
+                         timeout=30).json()
+        c = [(int(x["time"]) // 1000, float(x["high"]), float(x["low"])) for x in r]
+    c = [x for x in c if x[0] + 4 * 3600 <= end]       # completed candles only
+    if not c: return None
+    t, h, lo = max(c)
+    return {"H": h, "L": lo, "at": f"{dt.datetime.fromtimestamp(t, UTC):%H:%M} UTC"}
+
+def scan_crypto(now_utc, sent, lines, resume=None, h4cache=None, short=None):
     """Returns the label to start from next run if the cycle deadline cut this one short, so coins
     near the end of the list are not skipped run after run."""
     today = now_utc.date()
@@ -386,11 +431,27 @@ def scan_crypto(now_utc, sent, lines, resume=None):
             c = fn(sym)
             t = next((x for x in c if x[0] == today), None)
             if not t: continue
-            evaluate(label, "", t[1], t[4], t[2], t[3], analyze(c, today), sent, lines); done += 1
+            evaluate(label, "", t[1], t[4], t[2], t[3], analyze(c, today), sent, lines,
+                     h4=_crypto_h4_getter(label, sym, now_utc, h4cache if h4cache is not None else {}),
+                     short=short); done += 1
         except Exception as e: print("crypto fail", label, e)
         time.sleep(0.15)
     print(f"crypto scanned {done}/{len(jobs)}")
     return None
+
+_h4_left = [H4_FETCH_MAX]                            # 4h downloads left this run
+
+def _crypto_h4_getter(label, sym, now_utc, cache):
+    slot = int(now_utc.timestamp()) // 14400
+    def get(fetch):
+        c = cache.get(label)
+        if c and c.get("slot") == slot: return c["v"]
+        if not fetch or _h4_left[0] <= 0: return c["v"] if c else None
+        _h4_left[0] -= 1
+        v = crypto_h4(label, sym, now_utc)
+        cache[label] = {"slot": slot, "v": v}
+        return v
+    return get
 
 # ---------------- main ----------------
 CRYPTO_PREFIXES = ("DELTA:", "CDCX:")
@@ -426,8 +487,9 @@ def main(now=None):
     outbox = st.get("outbox") or []                  # undelivered Telegram messages, also kept
     if st.get("date") != str(today):
         st = {"date": str(today), "sent": {}}
-    st = {"date": st["date"], "sent": st.get("sent") or {}, "crypto": crypto, "outbox": outbox}
-    lines = []
+    st = {"date": st["date"], "sent": st.get("sent") or {}, "crypto": crypto, "outbox": outbox,
+          "h4": st.get("h4") or {}}
+    lines, short = [], []
     if now.weekday() <= 4:
         try:
             if not cache["labels"]:
@@ -449,13 +511,17 @@ def main(now=None):
                 v = q.get(k) or {}
                 last, o = v.get("last_price"), v.get("ohlc") or {}
                 if not last or not o.get("high"): continue
-                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k], st["sent"], lines, k)
+                evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k],
+                         st["sent"], lines, k, stops.upstox_h4(k, cache["levels"][k], now, st["h4"], uget, UP, _h4_left), short)
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
-        crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"))
+        crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"),
+                                       crypto.setdefault("h4", {}), short)
     print(f"alerts={len(lines)}")
-    text = f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + "\n\n".join(lines) if lines else ""
+    top = "\n".join(stops.shortlist(short))
+    text = (f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + (top + "\n\n" if top else "")
+            + "\n\n".join(lines)) if lines else ""
     if text or outbox:
         try: send(text, outbox)                      # updates outbox itself, even if it raises
         except Exception as e:                       # never lose the state (and the outbox) to a send bug
