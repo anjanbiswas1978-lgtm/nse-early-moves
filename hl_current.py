@@ -23,6 +23,7 @@ import upstox_rl
 import paper
 import market_day
 import stops
+import flow
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -51,6 +52,8 @@ DRY = os.getenv("DRY_RUN") == "1"
 PREOPEN_KEYS = {"NSE_INDEX|Nifty 50": "Nifty", "BSE_INDEX|SENSEX": "Sensex"}
 PREOPEN = {}                                         # today's pre-open sentiment, set by main()
 H4_FETCH_MAX = int(os.getenv("H4_FETCH_MAX", "40"))   # 4h-candle downloads per run for alert stops
+FLOW_FETCH_MAX = int(os.getenv("FLOW_FETCH_MAX", "30"))  # 1-minute candle downloads per run for delta/CVD
+BREAKS = []                                          # this run's breakouts/breakdowns, for volume + delta
 HIST_DAYS = 80
 RANK = {"NEAR": 1, "TOUCH": 2, "REJECTION": 3, "BREAKOUT": 3, "BREAKDOWN": 3}
 NAMES = {"WH": "Week High", "WL": "Week Low", "MH": "Month High", "ML": "Month Low",
@@ -73,7 +76,8 @@ def analyze(rows, today):
     for tag, rs in sel.items():
         if rs: lv[tag + "H"], lv[tag + "L"] = max(r[2] for r in rs), min(r[3] for r in rs)
     tr = [max(r[2] - r[3], abs(r[2] - p[4]), abs(r[3] - p[4])) for p, r in zip(rows, rows[1:])][-14:]
-    return {"lv": lv, "atr": sum(tr) / len(tr) if tr else 0, "pc": rows[-1][4] if rows else None}
+    return {"lv": lv, "atr": sum(tr) / len(tr) if tr else 0, "pc": rows[-1][4] if rows else None,
+            "av": flow.avg_volume(rows)}
 
 def classify(side, lvl, o, last, hi, lo, atr):
     rng = hi - lo
@@ -209,7 +213,7 @@ def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr, lv=None, sp=None):
     inval = lvl if kind != "REJECTION" else (hi if side == "H" else lo)   # structural invalidation
     paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo, lvl, inval)
 
-def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, short=None):
+def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, short=None, vol=None, now=None):
     """h4(fetch) -> the latest 4h candle for this instrument (fetch=False: only if already known)."""
     lv, atr = info.get("lv", {}), info.get("atr", 0)
     if not lv or atr <= 0: return
@@ -235,6 +239,12 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, 
                 except Exception as e: print("4h candle failed:", label, repr(e)[:100]); h = None
                 sp = {"h4": h, "pt": pt, "buf": buf}
             out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp, label, short))
+            if kind in ("BREAKOUT", "BREAKDOWN"):            # volume / delta line filled in by add_flow()
+                crypto = str(key or label).startswith(CRYPTO_PREFIXES)
+                b = {"id": len(BREAKS), "key": key or label, "label": label, "d": 1 if nm[1] == "H" else -1,
+                     "cur": cur, "last": last, "vol": vol, "crypto": crypto,
+                     "rvol": flow.rvol(key or label, vol, info.get("av"), now, crypto) if now else None}
+                BREAKS.append(b); out[-1] += f"\n   §FLOW{b['id']}§"
             try: paper_trade(key or label, label, kind, nm, lvl, last, hi, lo, atr, lv, sp)
             except Exception as e: print("paper trade not recorded:", repr(e))   # never stops alerts
     if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
@@ -342,7 +352,7 @@ def universe_upstox():
 def quotes(keys):
     out = {}
     for n in range(0, len(keys), 100):
-        d = uget(f"{UP}/market-quote/ohlc", params={"instrument_key": ",".join(keys[n:n + 100]), "interval": "1d"})
+        d = uget(f"{UP}/market-quote/quotes", params={"instrument_key": ",".join(keys[n:n + 100])})   # has volume
         for v in d.get("data", {}).values(): out[v["instrument_token"]] = v
     return out
 
@@ -357,7 +367,7 @@ def filter_price(cash):
 def up_daily(key, today):
     frm = today - dt.timedelta(days=HIST_DAYS)
     c = uget(f"{UP}/historical-candle/{quote(key, safe='')}/day/{today}/{frm}")["data"]["candles"]
-    return [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4]) for x in c]
+    return [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4], x[5]) for x in c]
 
 LEVEL_TRIES = int(os.getenv("LEVEL_TRIES", "3"))     # tries per instrument per day on transient errors
 FAIL_STREAK = 10                                     # this many failures in a row = outage: stop this run
@@ -425,11 +435,13 @@ def delta_candles(sym):
     end = int(time.time())
     r = requests.get(f"{DELTA}/v2/history/candles", params={"symbol": sym, "resolution": "1d",
                      "start": end - HIST_DAYS * 86400, "end": end}, timeout=30).json()["result"]
-    return sorted((dt.datetime.fromtimestamp(x["time"], UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
+    return sorted((dt.datetime.fromtimestamp(x["time"], UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"]),
+                   float(x.get("volume") or 0)) for x in r)
 
 def cdcx_candles(pair):
     r = requests.get(f"{CDCX_PUB}/market_data/candles", params={"pair": pair, "interval": "1d", "limit": HIST_DAYS}, timeout=30).json()
-    return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"])) for x in r)
+    return sorted((dt.datetime.fromtimestamp(x["time"] / 1000, UTC).date(), float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"]),
+                   float(x.get("volume") or 0)) for x in r)
 
 def crypto_h4(label, sym, now_utc):
     """Latest completed 4h candle (UTC-aligned) {"H", "L", "at"} from Delta / CoinDCX."""
@@ -470,7 +482,7 @@ def scan_crypto(now_utc, sent, lines, resume=None, h4cache=None, short=None):
             if not t: continue
             evaluate(label, "", t[1], t[4], t[2], t[3], analyze(c, today), sent, lines,
                      h4=_crypto_h4_getter(label, sym, now_utc, h4cache if h4cache is not None else {}),
-                     short=short); done += 1
+                     short=short, vol=t[5] if len(t) > 5 else None, now=now_utc); done += 1
         except Exception as e: print("crypto fail", label, e)
         time.sleep(0.15)
     print(f"crypto scanned {done}/{len(jobs)}")
@@ -489,6 +501,25 @@ def _crypto_h4_getter(label, sym, now_utc, cache):
         cache[label] = {"slot": slot, "v": v}
         return v
     return get
+
+def add_flow(text, now, today):
+    """Fill each break's volume / delta line; delta and CVD for the FLOW_FETCH_MAX highest-RVOL Upstox
+    breaks (one 1-minute candle call each). Returns (text, shortlist lines)."""
+    left = FLOW_FETCH_MAX
+    for b in sorted(BREAKS, key=lambda b: -(b["rvol"] or 0)):
+        f = {"vol": b["vol"], "rvol": b["rvol"]}
+        if not b["crypto"] and left > 0 and b["vol"]:
+            left -= 1
+            try: f["delta"], f["cvd"] = flow.delta_cvd(flow.upstox_candles(b["key"], uget, UP, today), now)
+            except Exception as e: print("1m candles failed:", b["label"], repr(e)[:80])
+        b["flow"] = f
+        ln = flow.line(f)
+        text = text.replace(f"\n   §FLOW{b['id']}§", f"\n   {ln}" if ln else "")
+    items = [(b["rvol"], f"{b['label']} {'Long' if b['d'] == 1 else 'Short'} {b['cur']}{fmt(b['last'])}"
+              + (f" Δ{flow.RECENT_MIN}m {flow.signed(b['flow']['delta'])} CVD {flow.signed(b['flow']['cvd'])}"
+                 if b["flow"].get("cvd") is not None else ""),
+              flow.confirms(b["flow"], b["d"])) for b in BREAKS]
+    return text, flow.shortlist(items)
 
 # ---------------- main ----------------
 CRYPTO_PREFIXES = ("DELTA:", "CDCX:")
@@ -556,16 +587,18 @@ def main(now=None):
                 last, o = v.get("last_price"), v.get("ohlc") or {}
                 if not last or not o.get("high"): continue
                 evaluate(cache["labels"][k], "₹", o.get("open") or last, last, o["high"], o["low"], cache["levels"][k],
-                         st["sent"], lines, k, stops.upstox_h4(k, cache["levels"][k], now, st["h4"], uget, UP, _h4_left), short)
+                         st["sent"], lines, k, stops.upstox_h4(k, cache["levels"][k], now, st["h4"], uget, UP, _h4_left), short,
+                         v.get("volume"), now)
         except Exception as e:
             print("upstox part failed:", repr(e))
     if CRYPTO:
         crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"),
                                        crypto.setdefault("h4", {}), short)
     print(f"alerts={len(lines)}")
+    body, hot = add_flow("\n\n".join(lines), now, today) if lines else ("", [])
     top = "\n".join(x for x in [preopen_line(PREOPEN) if short else ""] + stops.shortlist(short) if x)
-    text = (f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + (top + "\n\n" if top else "")
-            + "\n\n".join(lines)) if lines else ""
+    top = "\n\n".join(x for x in (top, "\n".join(hot)) if x)
+    text = (f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + (top + "\n\n" if top else "") + body) if lines else ""
     if text or outbox:
         try: send(text, outbox)                      # updates outbox itself, even if it raises
         except Exception as e:                       # never lose the state (and the outbox) to a send bug
