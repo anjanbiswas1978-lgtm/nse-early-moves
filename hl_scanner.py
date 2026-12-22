@@ -12,6 +12,9 @@ Alert states per level (highest state wins, each state alerts once per day):
   TOUCH  : day's high/low reached within TOUCH_PCT of the level, price not beyond it
   BREAK  : price beyond the level by > BREAK_BUF_PCT, crossed TODAY (previous close was inside it).
            Levels the previous close was already beyond are old news and are skipped.
+           SL (stops.py): the nearest of the week high, month high and latest 4h candle high + 1 point
+           for a downside break (lows - 1 point upside), others shown as alt SL; SL_PCT beyond the
+           level without any. T1/T2 = 1R/2R. Each message starts with the breaks whose stop is nearest.
   REJECTION: a completed RJ_TF-minute candle reaches the level (or pokes past it), closes back on the
              original side with a long wick (>= RJ_WICK of its range) -> separate alert with SL/targets
 
@@ -32,6 +35,7 @@ import requests
 
 import market_day
 import paper
+import stops
 import upstox_rl
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -44,6 +48,7 @@ NEAR_PCT = float(os.environ.get("NEAR_PCT", "0.30"))
 TOUCH_PCT = float(os.environ.get("TOUCH_PCT", "0.05"))
 BREAK_BUF_PCT = float(os.environ.get("BREAK_BUF_PCT", "0.10"))  # price must clear the level by this %
 SL_PCT = float(os.environ.get("SL_PCT", "0.60"))
+H4_FETCH_MAX = int(os.environ.get("H4_FETCH_MAX", "40"))   # 4h-candle downloads per scan for BREAK stops
 MIN_PRICE = float(os.environ.get("MIN_PRICE", "20"))   # cash stocks below this price are left out (as hl_current)
 INCLUDE_BSE = os.environ.get("INCLUDE_BSE", "1") == "1"
 INCLUDE_MCX = os.environ.get("INCLUDE_MCX", "1") == "1"
@@ -590,6 +595,14 @@ def scan_mode():
 
     alerts.sort(key=lambda a: -max([RANK[h[2]] for h in a[3]] + ([4] if a[4] else [])))
     lines = [f"📊 Week/Month H-L scan  {n:%d-%b %H:%M} IST"]
+    cur_lv = shared_levels(today)                    # hl_current's: current week H/L and 4h candles
+    h4cache, h4left, short = state.setdefault("h4", {}), [H4_FETCH_MAX], []
+
+    def uget(url):
+        r = get(url)
+        if r is None or r.status_code != 200:
+            raise RuntimeError("no response" if r is None else f"HTTP {r.status_code}")
+        return r.json()
     for k, lv, ltp, hits, rj in alerts:
         oh = (quotes.get(k) or {}).get("ohlc") or {}
         dh, dl = oh.get("high") or ltp, oh.get("low") or ltp
@@ -600,16 +613,30 @@ def scan_mode():
             icon = {"BREAK": "🟢⬆️" if side == "H" else "🔴⬇️", "TOUCH": "🎯", "NEAR": "👀"}[st]
             lines.append(f" {icon} {st} {LEVEL_NAMES[name]} {fmt(lvl)} ({(ltp / lvl - 1) * 100:+.2f}%)")
             if st == "BREAK":
-                if side == "H":
-                    sl = lvl * (1 - SL_PCT / 100)
-                    risk = ltp - sl
-                    t1, t2 = ltp + risk, ltp + 2 * risk
+                d = 1 if side == "H" else -1
+                info = cur_lv.get(k) or {}
+                levels = stops.stop_levels(info.get("lv") or {}, d, {"W": lv["pwl"] if d == 1 else lv["pwh"],
+                                                                     "M": lv["pml"] if d == 1 else lv["pmh"]})
+                try:
+                    h4 = stops.upstox_h4(k, info, n, h4cache, uget, API, h4left)(True)
+                except Exception as e:
+                    print("4h candle failed:", k, repr(e)[:100]); h4 = None
+                got = stops.plan(d, ltp, levels, h4, 1.0)
+                if got:
+                    (_, sl, t1, t2), cands = got
+                    risk = abs(ltp - sl)
                 else:
-                    sl = lvl * (1 + SL_PCT / 100)
-                    risk = sl - ltp
-                    t1, t2 = ltp - risk, ltp - 2 * risk
+                    cands = None
+                    sl = lvl * (1 - d * SL_PCT / 100)
+                    risk = d * (ltp - sl)
+                    t1, t2 = ltp + d * risk, ltp + 2 * d * risk
                 if risk > 0:
-                    lines.append(f"    SL {fmt(sl)} | T1 {fmt(t1)} | T2 {fmt(t2)}")
+                    lines.append(f"    SL {fmt(sl)}" + (f" ({cands[0][0]})" if cands else "")
+                                 + f" | T1 {fmt(t1)} | T2 {fmt(t2)}"
+                                 + ("".join(f", {fmt(v)} ({nm_})" for nm_, v in cands[1:]).replace(", ", " | alt SL ", 1)
+                                    if cands and len(cands) > 1 else ""))
+                    short.append((risk / ltp * 100, f"{lv['sym']} {'Long' if d == 1 else 'Short'} ₹{fmt(ltp)} SL {fmt(sl)}"
+                                  + (f" ({cands[0][0]})" if cands else "")))
                     paper.signal("prev", k, lv["sym"], "long" if side == "H" else "short", ltp, sl, t1, t2,
                                  f"BREAK {LEVEL_NAMES[name]}", "market", dh, dl, lvl, lvl)
         for name, side, start, b, wick in rj:
@@ -633,6 +660,9 @@ def scan_mode():
                 # stay where the alert puts them, so a fill already past T1 or the stop is not taken
                 paper.signal("prev", k, lv["sym"], "short" if side == "H" else "long", ltp, sl, t1, t2,
                              f"REJECTION {LEVEL_NAMES[name]}", "market", dh, dl, lvl, h_ if side == "H" else l_)
+    top = stops.shortlist(short)
+    if top:
+        lines[1:1] = top
     tg("\n".join(lines))
     save_json(STATE_FILE, state)
 
