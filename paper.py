@@ -421,10 +421,49 @@ def summary(book, day):
     if rows:
         w = sum(float(r["r"]) > 0.05 for r in rows)
         lines.append(f"Since start: {len(rows)} trades, win rate {w / len(rows) * 100:.0f}%, net {tot(rows):+.2f}R")
+    try:
+        opening = opening_summary(rows, day)
+    except Exception as e:                           # never let this section stop the summary
+        opening = [f"⏱ First 30 min: unavailable ({type(e).__name__})"]
+    if opening:
+        lines += [""] + opening
     for n, b in BOOKS.items():
         if b["on"]:
             lines += [""] + risk_summary(book, day, brows[n], n)
     return "\n".join(lines)
+
+
+OPEN_FROM, OPEN_TO = "09:15", "09:45"
+
+
+def opening_summary(rows, day):
+    """Main-book NSE/BSE trades signalled in the first 30 minutes after the open, by kind of setup:
+    today and since the start, to show whether the opening setups have an edge."""
+    first = [r for r in rows if r["key"].startswith(("NSE_", "BSE_"))
+             and OPEN_FROM <= r["signal_ist"][11:16] < OPEN_TO]
+    if not first:
+        return []
+    def setup(r):
+        kind = "Rejection" if "REJECTION" in r["kind"] else "Breakout" if r["side"] == "long" else "Breakdown"
+        return f"{kind} {'longs' if r['side'] == 'long' else 'shorts'}"
+    def stats(rs):
+        w = sum(float(r["r"]) > 0.05 for r in rs)
+        return f"{len(rs)} trades, {w} won ({w / len(rs) * 100:.0f}%), net {sum(float(r['r']) for r in rs):+.2f}R"
+    order = ["Rejection shorts", "Rejection longs", "Breakdown shorts", "Breakout longs"]
+    lines = [f"⏱ First 30 min ({OPEN_FROM}-{OPEN_TO}, NSE/BSE, main book)"]
+    today = [r for r in first if r["signal_ist"].startswith(day)]
+    lines.append("Today: " + (stats(today) if today else "no trades"))
+    for k in order:
+        rs = [r for r in today if setup(r) == k]
+        if rs:
+            lines.append(f"  {k}: {stats(rs)}")
+    days = len({r["signal_ist"][:10] for r in first})
+    lines.append(f"Since start ({days} day{'s' if days != 1 else ''}): {stats(first)}")
+    for k in order:
+        rs = [r for r in first if setup(r) == k]
+        if rs:
+            lines.append(f"  {k}: {stats(rs)}")
+    return lines
 
 
 def risk_summary(book, day, rows, name="risk"):
