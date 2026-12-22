@@ -141,8 +141,9 @@ def stop_levels(lv, d, fallback=None):
 
 
 def shortlist(items, n=5):
-    """items [(risk_pct, text)] -> lines for the 'nearest stops' list at the top of a message."""
-    items = sorted(items)[:n]
+    """items [(risk_pct, text[, against_preopen])] -> lines for the 'nearest stops' list at the top of
+    a message: trades with the pre-open sentiment first, then by risk."""
+    items = sorted(items, key=lambda x: (len(x) > 2 and x[2], x[0]))[:n]
     if not items:
         return []
-    return ["⭐ Nearest stops (risk to SL):"] + [f"  {i}. {t} · {r:.2f}%" for i, (r, t) in enumerate(items, 1)]
+    return ["⭐ Nearest stops (risk to SL):"] + [f"  {i}. {x[1]} · {x[0]:.2f}%" for i, x in enumerate(items, 1)]

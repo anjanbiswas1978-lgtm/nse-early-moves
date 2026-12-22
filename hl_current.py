@@ -14,7 +14,9 @@ Plans: R = |entry - SL|, T1 = entry +/- 1R, T2 = entry +/- 2R; next structural l
             candle low, - 1 point (breakdown: highs + 1 point); the others are shown as "alt SL".
             Without any, SL = level -/+ 0.25 ATR (0.5-1.5 ATR from entry).
             If price is > 1 ATR beyond the level it is "extended" -> plan is a retest entry at the level.
-  Each message starts with the breakouts / breakdowns whose stop is nearest (smallest risk).
+  Each message starts with the breakouts / breakdowns whose stop is nearest (smallest risk), those
+  with the pre-open sentiment first (Nifty 50 + Sensex open vs previous close: bullish favours longs,
+  bearish shorts; marked ✅ with / ⚠️ against).
   Rejection: SL = beyond the rejection extreme +/- 0.1 ATR (at least 0.5 ATR from entry)."""
 import os, json, gzip, time, datetime as dt, requests
 import upstox_rl
@@ -46,6 +48,8 @@ COINDCX_TOP = int(os.getenv("COINDCX_TOP", "60"))
 CASH = os.getenv("CASH", "1") == "1"
 CRYPTO = os.getenv("CRYPTO", "1") == "1"
 DRY = os.getenv("DRY_RUN") == "1"
+PREOPEN_KEYS = {"NSE_INDEX|Nifty 50": "Nifty", "BSE_INDEX|SENSEX": "Sensex"}
+PREOPEN = {}                                         # today's pre-open sentiment, set by main()
 H4_FETCH_MAX = int(os.getenv("H4_FETCH_MAX", "40"))   # 4h-candle downloads per run for alert stops
 HIST_DAYS = 80
 RANK = {"NEAR": 1, "TOUCH": 2, "REJECTION": 3, "BREAKOUT": 3, "BREAKDOWN": 3}
@@ -69,7 +73,7 @@ def analyze(rows, today):
     for tag, rs in sel.items():
         if rs: lv[tag + "H"], lv[tag + "L"] = max(r[2] for r in rs), min(r[3] for r in rs)
     tr = [max(r[2] - r[3], abs(r[2] - p[4]), abs(r[3] - p[4])) for p, r in zip(rows, rows[1:])][-14:]
-    return {"lv": lv, "atr": sum(tr) / len(tr) if tr else 0}
+    return {"lv": lv, "atr": sum(tr) / len(tr) if tr else 0, "pc": rows[-1][4] if rows else None}
 
 def classify(side, lvl, o, last, hi, lo, atr):
     rng = hi - lo
@@ -137,9 +141,10 @@ def render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp=None, label="", shor
         p, tag, cands = breakout_plan(side, lvl, last, atr, lv, **sp)
         out.append(plan_line("▲" if side == "H" else "▼", "Long @" if side == "H" else "Short @", p[0], p, tag, lv, atr, cands))
         if short is not None and p[0]:
+            mark, against = sentiment_mark(side == "H", cur == "₹")
             short.append((abs(p[0] - p[1]) / p[0] * 100,
-                          f"{label} {'Long' if side == 'H' else 'Short'} {cur}{fmt(p[0])} SL {fmt(p[1])}"
-                          + (f" ({cands[0][0]})" if cands else "") + (f" [{tag}]" if tag else "")))
+                          f"{mark}{label} {'Long' if side == 'H' else 'Short'} {cur}{fmt(p[0])} SL {fmt(p[1])}"
+                          + (f" ({cands[0][0]})" if cands else "") + (f" [{tag}]" if tag else ""), against))
     elif kind == "REJECTION":
         p, tag = reject_plan(side, lvl, last, hi, lo, atr)
         out.append(plan_line("▼" if side == "H" else "▲", "Short @" if side == "H" else "Long @", p[0], p, tag, lv, atr))
@@ -151,6 +156,38 @@ def render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp=None, label="", shor
         rp, rtag = reject_plan(side, lvl, lvl, hi, lo, atr)
         out.append(plan_line("▼" if side == "H" else "▲", "If rejects @", lvl, rp, rtag, lv, atr))
     return "\n".join(out)
+
+def sentiment_mark(long, indian=True):
+    """(prefix, against) for a trade vs today's pre-open sentiment (Indian markets only)."""
+    s = PREOPEN.get("sentiment")
+    if not indian or not s:
+        return "", False
+    against = (s == "bullish") != long
+    return ("⚠️ " if against else "✅ "), against
+
+def preopen(st, cache, q, now):
+    """Today's pre-open sentiment from the Nifty 50 / Sensex open (set in the 09:00-09:08 pre-open)
+    vs the previous close: bullish if their average is up. Kept in the state for the day."""
+    if (st.get("preopen") or {}).get("sentiment") or now.weekday() > 4 or (now.hour, now.minute) < (9, 15):
+        return st.get("preopen") or {}
+    gaps = {}
+    for k, name in PREOPEN_KEYS.items():
+        v, pc = q.get(k) or {}, (cache["levels"].get(k) or {}).get("pc")
+        o = (v.get("ohlc") or {}).get("open")
+        if o and not pc:                             # levels built before "pc" was kept
+            pc = next((r[4] for r in sorted(up_daily(k, now.date()), reverse=True) if r[0] < now.date()), None)
+        if o and pc:
+            gaps[name] = (o / pc - 1) * 100
+    if not gaps:
+        return {}
+    avg = sum(gaps.values()) / len(gaps)
+    return {"sentiment": "bullish" if avg > 0 else "bearish", **{k: round(v, 2) for k, v in gaps.items()}}
+
+def preopen_line(p):
+    if not p.get("sentiment"):
+        return ""
+    moves = ", ".join(f"{n} {p[n]:+.2f}%" for n in PREOPEN_KEYS.values() if n in p)
+    return f"Pre-open: {'🟢 Bullish' if p['sentiment'] == 'bullish' else '🔴 Bearish'} ({moves})"
 
 def should_send(sent, sig, kind):
     done = sent.get(sig, [])
@@ -488,7 +525,7 @@ def main(now=None):
     if st.get("date") != str(today):
         st = {"date": str(today), "sent": {}}
     st = {"date": st["date"], "sent": st.get("sent") or {}, "crypto": crypto, "outbox": outbox,
-          "h4": st.get("h4") or {}}
+          "h4": st.get("h4") or {}, "preopen": st.get("preopen") or {}}
     lines, short = [], []
     if now.weekday() <= 4:
         try:
@@ -506,7 +543,14 @@ def main(now=None):
                 traded = {"EQ": any(seg(k) == "EQ" for k in keys) and market_day.traded_today("EQ", now),
                           "MCX": bool(mcx) and market_day.traded_today("MCX", now, market_day.mcx_refs(mcx))}
                 keys = [k for k in keys if traded[seg(k)]]
-            q = quotes(keys) if keys else {}
+            eq_open = any("MCX" not in k for k in keys)    # holidays: keys has no traded NSE/BSE
+            idx = [k for k in PREOPEN_KEYS if k not in keys] if eq_open else []
+            q = quotes(keys + idx) if keys else {}
+            try:
+                if eq_open: st["preopen"] = preopen(st, cache, q, now)
+                PREOPEN.clear(); PREOPEN.update(st["preopen"])
+            except Exception as e:
+                print("pre-open sentiment failed:", repr(e))
             for k in keys:
                 v = q.get(k) or {}
                 last, o = v.get("last_price"), v.get("ohlc") or {}
@@ -519,7 +563,7 @@ def main(now=None):
         crypto["resume"] = scan_crypto(now.astimezone(UTC), crypto["sent"], lines, crypto.get("resume"),
                                        crypto.setdefault("h4", {}), short)
     print(f"alerts={len(lines)}")
-    top = "\n".join(stops.shortlist(short))
+    top = "\n".join(x for x in [preopen_line(PREOPEN) if short else ""] + stops.shortlist(short) if x)
     text = (f"Current Wk/Mo HL {now:%d-%b %H:%M}\n\n" + (top + "\n\n" if top else "")
             + "\n\n".join(lines)) if lines else ""
     if text or outbox:

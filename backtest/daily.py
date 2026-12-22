@@ -24,6 +24,7 @@ FIRST_TO = "10:15"
 SLOTS = [("09:15-09:30", "00:00", "09:30"), ("09:30-10:00", "09:30", "10:00"), ("10:00-10:15", "10:00", FIRST_TO)]
 FIELDS = ["n", "win", "t1", "t2", "sl", "close_r", "back30", "back60", "opp30", "opp60"]
 NIFTY = "NSE_INDEX|Nifty 50"
+SENSEX = "BSE_INDEX|SENSEX"
 GAP_PCT = 0.3                 # Nifty open vs previous close: beyond +/- this is a gap up / gap down
 
 
@@ -65,10 +66,9 @@ def candles(key, day):
     return sorted((dt.datetime.fromisoformat(x[0]), x[2], x[3], x[4]) for x in c if x[0][:10] == day)
 
 
-def market(day):
-    """Nifty 50 on the day: opening gap vs the previous close, and the day's direction (close vs
-    open). Saved with the day's counts so the totals can be split by kind of day."""
-    k = quote(NIFTY, safe="")
+def index_day(key, day):
+    """(previous close, open, close) of an index on day, or None."""
+    k = quote(key, safe="")
     frm = (dt.date.fromisoformat(day) - dt.timedelta(days=12)).isoformat()
     daily = hl_current.uget(f"{hl_current.UP}/historical-candle/{k}/day/{day}/{frm}")["data"]["candles"]
     daily = sorted((x[0][:10], x[1], x[4]) for x in daily)
@@ -82,10 +82,28 @@ def market(day):
         o, c = (m[0][1], m[-1][4]) if m else (None, None)
     if not prev or not o or not c:
         return None
-    pc = prev[-1][2]
+    return prev[-1][2], o, c
+
+
+def market(day):
+    """The day's pre-open sentiment and direction, saved with its counts so the totals can be split by
+    kind of day. Pre-open: Nifty 50 and Sensex open (set by the 09:00-09:08 pre-open session) vs the
+    previous close, bullish if their average is up, bearish if down. Day: Nifty close vs open."""
+    n, x = index_day(NIFTY, day), None
+    if not n:
+        return None
+    try:
+        x = index_day(SENSEX, day)
+    except Exception as ex:
+        print("sensex data failed", repr(ex)[:100])
+    pc, o, c = n
     gap = (o / pc - 1) * 100
-    return {"gap_pct": round(gap, 2), "change_pct": round((c / pc - 1) * 100, 2),
+    sgap = (x[1] / x[0] - 1) * 100 if x else None
+    avg = (gap + sgap) / 2 if sgap is not None else gap
+    return {"gap_pct": round(gap, 2), "sensex_gap_pct": None if sgap is None else round(sgap, 2),
+            "change_pct": round((c / pc - 1) * 100, 2),
             "gap": "up" if gap >= GAP_PCT else "down" if gap <= -GAP_PCT else "flat",
+            "preopen": "bullish" if avg > 0 else "bearish",
             "day": "up" if c > o else "down"}
 
 
@@ -166,8 +184,9 @@ def message(day, agg, stats):
                      f"{opp} hit {al['opp60'] / al['n'] * 100:.0f}%")
     mk = agg.get("_market")
     if mk:
-        lines.append(f"Nifty: opened {mk['gap_pct']:+.2f}% (gap {mk['gap']}), "
-                     f"closed {mk['change_pct']:+.2f}% ({mk['day']} day: close vs open)")
+        sx = f", Sensex {mk['sensex_gap_pct']:+.2f}%" if mk.get("sensex_gap_pct") is not None else ""
+        lines.append(f"Pre-open: {mk.get('preopen', '?')} (Nifty opened {mk['gap_pct']:+.2f}%{sx}); "
+                     f"Nifty closed {mk['change_pct']:+.2f}% ({mk['day']} day: close vs open)")
     days = sorted(stats)
 
     def total(ds, side, b):
@@ -183,8 +202,9 @@ def message(day, agg, stats):
             if tot["n"]:
                 label = names[side][0].split(" (")[0] + ("" if b == "all" else f" {b}")
                 lines.append(("" if b == "all" else "  ") + line(tot, label))
-    for what, field, kinds in (("opening gap", "gap", ("down", "flat", "up")), ("day", "day", ("down", "up"))):
-        lines.append(f"\nBy {what} (Nifty, since {days[0]}):")
+    for what, field, kinds in (("pre-open sentiment", "preopen", ("bearish", "bullish")),
+                               ("opening gap", "gap", ("down", "flat", "up")), ("day", "day", ("down", "up"))):
+        lines.append(f"\nBy {what} (Nifty{'/Sensex' if field == 'preopen' else ''}, since {days[0]}):")
         for kind in kinds:
             ds = [x for x in days if (stats[x].get("_market") or {}).get(field) == kind]
             if not ds:
@@ -196,9 +216,9 @@ def message(day, agg, stats):
                     parts.append(f"{word} win {a['win'] / a['n'] * 100:.0f}% of {a['n']}"
                                  + (f" (09:15-09:30 {early['win'] / early['n'] * 100:.0f}% of {early['n']}, "
                                     f"{early['close_r'] / early['n']:+.2f}R)" if early["n"] else ""))
-            label = f"Gap {kind}" if field == "gap" else f"{kind.capitalize()} days"
+            label = {"gap": f"Gap {kind}", "preopen": f"{kind.capitalize()} pre-open"}.get(field, f"{kind.capitalize()} days")
             lines.append(f"  {label} ({len(ds)}d): " + "; ".join(parts))
-    lost = [x for x in days if not stats[x].get("_market")]
+    lost = [x for x in days if "preopen" not in (stats[x].get("_market") or {})]
     if lost:
         lines.append(f"  (Nifty data missing for {len(lost)} day(s), not split)")
     lines.append("Win = T1 before the stop, or in profit at 15:20. No costs included.")
@@ -229,7 +249,7 @@ def main():
         sys.exit(1 if errors else 0)
     stats = json.load(open(STATS)) if os.path.exists(STATS) else {}
     stats[day] = aggregate(rows)
-    for dday in [day] + [x for x in stats if x != day and not stats[x].get("_market")]:
+    for dday in [day] + [x for x in stats if x != day and "preopen" not in (stats[x].get("_market") or {})]:
         try:                                         # also fills days saved before this split existed
             mk = market(dday)
             if mk:
