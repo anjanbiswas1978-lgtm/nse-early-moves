@@ -16,7 +16,7 @@ jobs:
           python-version-file: .python-version
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Backtest 22 Dec week-low breakdowns
+      - name: Backtest 22 Dec first-hour breakouts and breakdowns
         env:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
           # a modest share of the Upstox limit, so HL live keeps its own
