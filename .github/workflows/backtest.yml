@@ -1,0 +1,25 @@
+name: backtest breakdowns
+# One-off backtest, runs only on pushes to this branch (not on main).
+on:
+  push:
+    branches: [backtest/breakdowns]
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Backtest 22 Dec week-low breakdowns
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          # a modest share of the Upstox limit, so HL live keeps its own
+          UPSTOX_BUDGET_30M: "1300"
+          UPSTOX_BUDGET_1M: "200"
+        run: python backtest/breakdowns.py 2026-12-22
