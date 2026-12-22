@@ -226,6 +226,14 @@ def risk_admit(book, signals, events, now):
         if day.get("date") != str(today):
             day.update(date=str(today), taken=0, consec_losses=0, pnl_inr=0.0)
     ref, evs, seen = risk.ref_data(today), risk.load_events(), set()
+    # liquid instruments first, so the opening rush's time budget goes to signals that can pass
+    signals = sorted(signals, key=lambda s: risk.priority(s["key"], ref))
+    try:                                             # spreads for all stock signals in a few calls
+        stock_keys = [s["key"] for s in signals if risk.segment(s["key"]) in ("EQ", "BSE")]
+        if stock_keys and in_session(stock_keys[0], now):
+            risk.prefetch_quotes(stock_keys + [risk.VIX_KEY])
+    except Exception as e:
+        print("risk: quote prefetch failed", repr(e))
     for s in signals:
         if s["key"] in seen:
             continue

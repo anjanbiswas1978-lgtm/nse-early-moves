@@ -34,7 +34,7 @@ apply); only 09:15-09:30 is a no-trade window; volume = today's volume against t
 in proportion to the session elapsed; events within 24 h reject; stop 0.25 daily ATR beyond the
 invalidation; net R:R >= 3.0 after delivery / overnight costs; at most 5 open swing trades.
 The review of each signal is written, in the reviewer's JSON format, to risk_decisions.jsonl."""
-import csv, io, json, math, os, time, datetime as dt
+import csv, io, json, math, os, shutil, time, datetime as dt
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 import requests
@@ -192,21 +192,96 @@ def uget(path, **params):
     return hl_current.uget(UP + path, params=params or None)
 
 
+_QUOTES = {}                  # instrument key -> (fetch time, full quote), filled by prefetch_quotes
+QUOTE_MAX_AGE = 60
+
+
 def full_quotes(keys):
-    out = {}
+    """Full quotes (depth, volume, last price); one call per 100 keys. Quotes prefetched less than
+    QUOTE_MAX_AGE seconds ago are reused."""
+    now = time.time()
     keys = [k for k in dict.fromkeys(keys) if k]
-    for n in range(0, len(keys), 100):
-        d = uget("/market-quote/quotes", instrument_key=",".join(keys[n:n + 100]))
+    out = {k: _QUOTES[k][1] for k in keys if k in _QUOTES and now - _QUOTES[k][0] < QUOTE_MAX_AGE}
+    todo = [k for k in keys if k not in out]
+    for n in range(0, len(todo), 100):
+        d = uget("/market-quote/quotes", instrument_key=",".join(todo[n:n + 100]))
         for v in (d.get("data") or {}).values():
             out[v.get("instrument_token")] = v
     return out
 
 
+def prefetch_quotes(keys):
+    """Quotes for a whole cycle's signals in a few calls, so the spread rule runs without a per-signal
+    fetch and market_data reuses them."""
+    now = time.time()
+    for k, v in full_quotes(keys).items():
+        _QUOTES[k] = (now, v)
+
+
+def quote_spread(q):
+    """Bid-ask spread in % of the mid price from a full quote, or None without both sides."""
+    dep = (q or {}).get("depth") or {}
+    bid = ((dep.get("buy") or [{}])[0]).get("price") or 0
+    ask = ((dep.get("sell") or [{}])[0]).get("price") or 0
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return None
+    return (ask - bid) / ((ask + bid) / 2) * 100
+
+
+CACHE_DIR = "risk_cache"      # daily candles per instrument for today (not committed); a new day starts empty
+
+
+def _cache_path(key, today):
+    return os.path.join(CACHE_DIR, str(today), key.replace("|", "_").replace(":", "_") + ".json")
+
+
 def up_daily(key, today):
+    """Daily candles before today. They do not change during the day, so each instrument is fetched
+    once a day and kept in CACHE_DIR: repeat signals and the opening rush then need fewer API calls."""
+    path = _cache_path(key, today)
+    try:
+        return [(dt.date.fromisoformat(r[0]),) + tuple(r[1:]) for r in json.load(open(path))]
+    except (OSError, ValueError):
+        pass
     frm = dt.date(today.year - 1, 1, 1)
     c = uget(f"/historical-candle/{quote(key, safe='')}/day/{today}/{frm}")["data"]["candles"]
     rows = [(dt.date.fromisoformat(x[0][:10]), x[1], x[2], x[3], x[4], x[5] or 0) for x in c]
-    return sorted(r for r in rows if r[0] < today)
+    rows = sorted(r for r in rows if r[0] < today)
+    try:
+        if not os.path.isdir(os.path.dirname(path)):
+            for old in os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []:
+                shutil.rmtree(os.path.join(CACHE_DIR, old), ignore_errors=True)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump([[r[0].isoformat()] + list(r[1:]) for r in rows], f)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        print("risk: daily cache write failed", key, repr(e))
+    return rows
+
+
+def turnover_cr(daily):
+    """Average daily turnover of the last 20 sessions, in crore."""
+    last20 = daily[-20:]
+    return sum(r[4] * r[5] for r in last20) / len(last20) / 1e7 if last20 else 0
+
+
+def cached_turnover(key, today):
+    """Turnover from today's cached daily candles, or None if this instrument was not fetched yet today."""
+    try:
+        rows = json.load(open(_cache_path(key, today)))
+    except (OSError, ValueError):
+        return None
+    return turnover_cr([tuple(r) for r in rows])
+
+
+def priority(key, ref):
+    """Review order inside a cycle: liquid instruments first (indices, MCX, crypto, F&O and Nifty 500
+    stocks), then other NSE/BSE stocks, which mostly fail the turnover rule."""
+    seg = segment(key)
+    if seg in ("EQ", "BSE") and key not in set(ref.get("fno") or []) and isin(key) not in (ref.get("sector") or {}):
+        return 1
+    return 0
 
 
 def up_5min(key, today):
@@ -433,6 +508,14 @@ def review(s, state, ref, events, now, gather=None, profile="intraday"):
             span = f"{P['event_min'] // 60} h" if P["event_min"] >= 120 else f"{P['event_min']} min"
             fails.append(f"R4 event within {span}: {desc or scope}")
             break
+    if seg in ("EQ", "BSE"):                         # known without a per-signal API call
+        tc = cached_turnover(key, t.date())
+        if tc is not None and tc < MIN_TURNOVER_CR:
+            fails.append(f"R2 avg_daily_turnover {tc:.1f} cr < {MIN_TURNOVER_CR:g} cr")
+        pq = _QUOTES.get(key)
+        sp = quote_spread(pq[1]) if pq and time.time() - pq[0] < QUOTE_MAX_AGE else None
+        if sp is not None and sp > MAX_SPREAD_PCT:
+            fails.append(f"R2 bid_ask_spread {sp:.2f}% > {MAX_SPREAD_PCT}%")
     if fails:
         return decide(s, fails, None, facts, "static checks failed; market data not fetched")
 
@@ -566,8 +649,7 @@ def market_data(s, seg, ref, now):
         except Exception as e:
             print("risk: future daily volume failed", fut, repr(e))
     if seg in ("EQ", "BSE"):
-        last20 = daily[-20:]
-        md["turnover_cr"] = sum(r[4] * r[5] for r in last20) / len(last20) / 1e7 if last20 else 0
+        md["turnover_cr"] = turnover_cr(daily)
     if seg in ("EQ", "BSE", "INDEX"):
         v = q.get(VIX_KEY) or {}
         if v.get("last_price") and v.get("net_change") is not None:
