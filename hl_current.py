@@ -24,6 +24,7 @@ import paper
 import market_day
 import stops
 import flow
+import tgpace
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -213,6 +214,15 @@ def paper_trade(key, label, kind, nm, lvl, last, hi, lo, atr, lv=None, sp=None):
     inval = lvl if kind != "REJECTION" else (hi if side == "H" else lo)   # structural invalidation
     paper.signal("cur", key, label, "long" if d == 1 else "short", *p, kind, order, hi, lo, lvl, inval)
 
+QUIET_UNTIL = os.getenv("QUIET_UNTIL", "09:30")     # NEAR/TOUCH of cash stocks: recorded, not sent, before this
+
+def quiet(kind, cur, label, now):
+    """The open brings thousands of alerts at once: until QUIET_UNTIL, NEAR / TOUCH alerts of cash
+    stocks are recorded as sent without a message (they still fire later if they become a break or
+    rejection). F&O stocks, indices, MCX and crypto alert as usual."""
+    return (kind in ("NEAR", "TOUCH") and cur == "₹" and label.endswith(("[NSE]", "[BSE]"))
+            and now is not None and now.strftime("%H:%M") < QUIET_UNTIL)
+
 def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, short=None, vol=None, now=None):
     """h4(fetch) -> the latest 4h candle for this instrument (fetch=False: only if already known)."""
     lv, atr = info.get("lv", {}), info.get("atr", 0)
@@ -228,6 +238,7 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, 
         sig = f"{label}|{nm}|{lvl:g}"
         if kind and should_send(sent, sig, kind):
             sent.setdefault(sig, []).append(kind)
+            if quiet(kind, cur, label, now): continue
             if kind == "REJECTION" and (kind, nm[1]) in merged:      # same wick through 2 levels = same trade
                 i = merged[(kind, nm[1])]
                 out[i] = out[i].replace("\n", f"\n   (also rejected {NAMES[nm]} {fmt(lvl)})\n", 1)
@@ -269,6 +280,7 @@ def post(text):
     if not tok or not chat:
         print("telegram secrets missing"); return False
     for attempt in range(3):
+        tgpace.wait_turn()                           # shared with the other scanners: ~1 message/s
         try:
             r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
                               data={"chat_id": chat, "text": text}, timeout=30)
@@ -279,7 +291,10 @@ def post(text):
         if r.status_code == 429:
             try: wait = float((r.json().get("parameters") or {}).get("retry_after", 5))
             except ValueError: wait = 5
-            time.sleep(min(wait + 1, 60)); continue
+            tgpace.blocked_until(wait)
+            if wait > 60 or wait + 5 > time_left():      # blocked for long: keep it for the next run
+                print(f"telegram 429, blocked {wait:.0f}s"); return False
+            continue
         print("telegram", r.status_code, r.text[:200])
         if 400 <= r.status_code < 500: return False   # bad request/token: retrying now won't help
         time.sleep(3 * (attempt + 1))
@@ -298,6 +313,8 @@ def send(text, outbox):
             if age > OUTBOX_MAX_AGE:
                 print(f"dropping undelivered alert from {age / 60:.0f} min ago"); i += 1; continue
             msg = c if age < 60 else f"(delayed {age / 60:.0f} min - check price before acting)\n" + c
+            if time_left() < 15:                     # the cycle is ending: the rest goes next run
+                print(f"cycle deadline, {len(queue) - i} message(s) kept for the next run"); break
             if not post(msg):
                 print(f"telegram send failed, {len(queue) - i} message(s) kept for the next run"); break
             i += 1

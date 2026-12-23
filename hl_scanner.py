@@ -36,6 +36,7 @@ import requests
 import market_day
 import paper
 import stops
+import hl_current                                    # Telegram sending with outbox + pacing
 import flow
 import upstox_rl
 
@@ -545,6 +546,9 @@ def scan_mode():
             if RANK[st] <= sent.get(sk, 0):
                 continue
             sent[sk] = RANK[st]
+            if (st in ("NEAR", "TOUCH") and not lv.get("fno") and lv.get("seg") != "MCX"
+                    and n.strftime("%H:%M") < hl_current.QUIET_UNTIL):
+                continue                             # the open's flood: cash NEAR/TOUCH recorded, not sent
             hits.append((name, side, st))
         if hits:
             alerts[k] = [lv, ltp, hits, []]
@@ -590,6 +594,11 @@ def scan_mode():
 
     if not alerts:
         print("no new alerts")
+        if state.get("outbox"):                      # still deliver what an earlier scan could not
+            try:
+                hl_current.send("", state["outbox"])
+            except Exception as e:
+                print("send failed:", repr(e))
         save_json(STATE_FILE, state)
         if MANUAL:
             tg(f"HL scan manual run OK - checked {len(quotes)} of {len(items)} instruments, {checked} rejection checks, no new alerts.")
@@ -691,7 +700,11 @@ def scan_mode():
     top = stops.shortlist(short)
     if top:
         lines[1:1] = ([f"Pre-open: {'🟢 Bullish' if po == 'bullish' else '🔴 Bearish'}"] if po else []) + top
-    tg("\n".join(lines))
+    outbox = state.setdefault("outbox", [])          # undelivered messages are retried next scan
+    try:
+        hl_current.send("\n".join(lines), outbox)
+    except Exception as e:
+        print("send failed:", repr(e))
     save_json(STATE_FILE, state)
 
 
