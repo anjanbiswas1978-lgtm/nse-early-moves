@@ -5,6 +5,9 @@ listing the stocks, indices and MCX contracts already trading away from the prev
                     a normal day's, and the order book left after the auction: delta = pending buy
                     minus pending sell quantity. Real CVD needs trades, which start at 09:15.
   Indices           pre-open value vs previous close (no volume).
+  Index futures     the nearest NSE and BSE index futures: pre-open price vs previous close, volume
+                    against a normal day, order-book delta, and delta / CVD from 1-minute candles
+                    once they trade (the "at the open" fallback).
   MCX               overnight move: price vs the previous session's close (23:30), with volume,
                     its pace (RVOL) and delta / CVD estimated from 1-minute candles since 09:00.
 
@@ -120,16 +123,70 @@ def mcx_lines(L, q, day, now):
     return [r[2] for r in rows]
 
 
-def message(L, q, now, at_open):
+def index_futures():
+    """Nearest-expiry future of every NSE / BSE index: [(key, label)]."""
+    best, now_ms = {}, dt.datetime.now(IST).timestamp() * 1000
+    for ex in ("NSE", "BSE"):
+        for i in hc.load(ex):
+            u = i.get("underlying_key") or ""
+            if (i.get("segment") == f"{ex}_FO" and i.get("instrument_type") == "FUT" and "_INDEX|" in u
+                    and i.get("expiry", 0) >= now_ms and (u not in best or i["expiry"] < best[u]["expiry"])):
+                best[u] = i
+    return [(i["instrument_key"], f"{i.get('underlying_symbol') or i['underlying_key'].split('|')[1]} FUT "
+             f"{dt.datetime.fromtimestamp(i['expiry'] / 1000, IST):%d-%b}") for i in best.values()]
+
+
+def future_lines(futs, q, day, now):
+    rows = []
+    for k, label in futs:
+        v = q.get(k) or {}
+        last, chg = v.get("last_price"), v.get("net_change")
+        if not (last and chg is not None and traded_on(v, day)):
+            continue
+        pc = last - chg
+        g, vol = pct(last, pc), float(v.get("volume") or 0)
+        d = -1 if g < 0 else 1
+        buy, sell = float(v.get("total_buy_quantity") or 0), float(v.get("total_sell_quantity") or 0)
+        f, av = {"vol": vol}, None
+        if hc.time_left() > 20:
+            try:
+                av = flow.avg_volume(sorted(r for r in hc.up_daily(k, day) if r[0] < day))
+                c = flow.upstox_candles(k, hc.uget, hc.UP, day)
+                if c:                                    # trading has started: delta / CVD from candles
+                    f["delta"], f["cvd"] = flow.delta_cvd(c, now)
+            except Exception as e:
+                print("future data failed:", k, repr(e)[:120])
+        txt = f"{label} {last:,.2f} ({g:+.2f}%) · vol {flow.num(vol)}"
+        if av:
+            txt += f" ({vol / av * 100:.1f}% of avg day)"
+        if f.get("cvd") is not None:
+            ok = f["delta"] * d > 0 and f["cvd"] * d > 0
+            txt += f" · Δ{flow.RECENT_MIN}m {flow.signed(f['delta'])} · CVD {flow.signed(f['cvd'])} (est.)"
+        else:
+            ok = (buy - sell) * d > 0
+            if buy + sell:
+                txt += (f" · book Δ {flow.signed(buy - sell)} ({'sell' if d < 0 else 'buy'} "
+                        f"{(sell if d < 0 else buy) / (buy + sell) * 100:.0f}%)")
+        if v.get("oi"):
+            txt += f" · OI {flow.num(float(v['oi']))}"
+        rows.append((g, f"{'✔' if ok else '✖'} {txt}"))
+    rows.sort()
+    return [r[1] for r in rows]
+
+
+def message(L, q, now, at_open, futs=()):
     day = now.date()
     s = stock_rows(L, q, day)
     idx, mcx = index_lines(L, q, day), mcx_lines(L, q, day, now)
-    if not (s[-1][1] or s[1][1] or idx or mcx):
+    fut = future_lines(futs, q, day, now)
+    if not (s[-1][1] or s[1][1] or idx or mcx or fut):
         return None
     when = "at the open (no pre-open prices from Upstox)" if at_open else "after the pre-open auction"
     lines = [f"🌅 Pre-market movers {now:%d-%b %H:%M} IST", f"Price vs previous close, {when}."]
     if idx:
         lines += ["", "Indices:"] + ["  " + x for x in idx]
+    if fut:
+        lines += ["", "Index futures (✔ delta agrees with the move):"] + ["  " + x for x in fut]
     if mcx:
         lines += ["", "MCX overnight (since the 23:30 close; ✔ delta and CVD agree with the move):"] + ["  " + x for x in mcx]
     for d, head in ((-1, "🔻 Gap down"), (1, "🔺 Gap up")):
@@ -137,8 +194,8 @@ def message(L, q, now, at_open):
         if top:
             lines += ["", f"{head} ({n} stocks ≥ {GAP_MIN}%; top {len(top)}, ✔ order book agrees, by pre-open volume):"]
             lines += [f"  {i}. {t}" for i, t in enumerate(top, 1)]
-    lines += ["", "Stocks: book Δ = pending buy minus sell orders" + (" after the auction" if not at_open else "")
-              + "; CVD starts with trading at 09:15. MCX Δ/CVD estimated from 1-minute candles."]
+    lines += ["", "Book Δ = pending buy minus sell orders" + (" after the auction" if not at_open else "")
+              + "; CVD needs trades, which start at 09:15. Candle Δ/CVD estimated from 1-minute candles."]
     return "\n".join(lines)
 
 
@@ -163,14 +220,18 @@ def main(now=None):
         print("premarket: no levels:", e); return
     if L.get("date") != str(now.date()):
         print("premarket: levels are from", L.get("date"), "- skipped"); return
-    q = hc.quotes(list(L["levels"]))
+    try:
+        futs = index_futures()
+    except Exception as e:                           # the rest of the message still goes out
+        print("index futures unavailable:", repr(e)[:120]); futs = []
+    q = hc.quotes(list(L["levels"]) + [k for k, _ in futs])
     eq = [k for k in L["levels"] if k.startswith(("NSE_EQ", "BSE_EQ"))]
     live = sum(traded_on(q.get(k) or {}, now.date()) for k in eq)
     at_open = hm >= OPEN_AT
     print(f"premarket: {live}/{len(eq)} stocks with a price today")
     if live < 0.3 * len(eq) and not at_open:
         print("premarket: pre-open prices not in yet, trying again next cycle"); return
-    text = message(L, q, now, at_open)
+    text = message(L, q, now, at_open, futs)
     if text is None:
         if at_open:                                  # nothing traded by 09:15+: a holiday
             json.dump({"date": str(now.date()), "sent": None}, open(DONE, "w"))
