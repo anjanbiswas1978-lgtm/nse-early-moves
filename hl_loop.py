@@ -15,6 +15,9 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 INTERVAL = 300
 CYCLE_RESERVE = 20      # each cycle's scripts must finish this many seconds before the next is due
+# Cycles start on the clock: 5-minute marks + ALIGN_S seconds (09:00:20, 09:05:20, ... 09:15:20), so the
+# first scan of MCX (09:00) and NSE/BSE (09:15) runs within seconds of the open, not up to 5 min later.
+ALIGN_S = int(os.environ.get("ALIGN_S", "20"))
 PAPER_SECONDS = 45      # kept at the end of each cycle for paper.py (after the scanners)
 # Capped here, not only in the workflow: a job-level env: value wins over one written to GITHUB_ENV,
 # so the workflow's own cap did not apply. 330 min + a last cycle (up to ~10 min if a script hangs)
@@ -205,7 +208,8 @@ def main():
         left = (end - dt.datetime.now(IST)).total_seconds()
         if left <= 0:
             break
-        time.sleep(min(left, max(5, INTERVAL - (time.time() - t0))))
+        nxt = (int((time.time() - ALIGN_S) // INTERVAL) + 1) * INTERVAL + ALIGN_S   # next 5-minute mark
+        time.sleep(min(left, max(5, nxt - time.time())))
     print("session finished after", n, "scans")
 
 
