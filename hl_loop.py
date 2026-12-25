@@ -108,7 +108,8 @@ done_today = set()
 CHECKPOINT_MIN = int(os.environ.get("CHECKPOINT_MIN") or "30")
 STATE_FILES = ["state.json", "state_cur.json",      # small: alerts sent, crypto state, outbox
                "paper.json", "paper_trades.csv",     # paper trader: open positions, closed trades
-               "risk_decisions.jsonl", "risk_ref.json"]  # risk reviews, its reference data
+               "risk_decisions.jsonl", "risk_ref.json",
+               "premarket.json"]                     # pre-market movers: sent today?  # risk reviews, its reference data
 LEVELS_CACHE = "levels_cur.json"                     # ~1 MB on weekdays, rebuildable
 
 
@@ -194,6 +195,8 @@ def main():
         jobs = [("current scan", ["hl_current.py"], env)]
         if PREV and now.weekday() <= 4:              # weekends: only crypto runs (inside hl_current.py)
             jobs.insert(0, ("prev scan", ["hl_scanner.py", "scan"], env))
+        if now.weekday() <= 4 and "09:08" <= now.strftime("%H:%M") < "09:25":
+            jobs.append(("pre-market movers", ["premarket.py"], env))   # sends once, before 09:15
         run_parallel(jobs, t0 + INTERVAL - CYCLE_RESERVE - PAPER_SECONDS)
         if os.environ.get("PAPER", "1") == "1":     # after the scanners: trades from this cycle's alerts
             run_parallel([("paper trader", ["paper.py"], env)], t0 + INTERVAL - CYCLE_RESERVE)
