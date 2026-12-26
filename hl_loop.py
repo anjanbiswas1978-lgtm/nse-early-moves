@@ -180,6 +180,21 @@ def refresh_levels():
         print("levels refresh skipped:", e, flush=True)
 
 
+CMD = None                                           # tgcmd.py: /flow answers in Telegram
+
+
+def commands():
+    """Keep the Telegram command listener running for the whole run (restarted if it died)."""
+    global CMD
+    if os.environ.get("TG_COMMANDS", "1") != "1" or (CMD and CMD.poll() is None):
+        return
+    try:
+        CMD = subprocess.Popen([sys.executable, "tgcmd.py"], env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        print("telegram command listener started", flush=True)
+    except Exception as e:
+        print("telegram command listener failed:", e, flush=True)
+
+
 def main():
     end = dt.datetime.now(IST) + dt.timedelta(minutes=RUN_MINUTES)
     print(f"scanning until {end:%d-%b %H:%M} IST", flush=True)
@@ -192,6 +207,7 @@ def main():
             checkpoint_state()                          # scripts are not running now: files are complete
             last_checkpoint = t0
         dispatch_daily(now)
+        commands()
         if os.environ.get("GITHUB_ACTIONS") == "true":
             refresh_levels()
         env = budget(now)
@@ -210,6 +226,8 @@ def main():
             break
         nxt = (int((time.time() - ALIGN_S) // INTERVAL) + 1) * INTERVAL + ALIGN_S   # next 5-minute mark
         time.sleep(min(left, max(5, nxt - time.time())))
+    if CMD and CMD.poll() is None:
+        CMD.terminate()
     print("session finished after", n, "scans")
 
 
