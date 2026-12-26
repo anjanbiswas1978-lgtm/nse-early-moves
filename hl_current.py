@@ -53,8 +53,10 @@ DRY = os.getenv("DRY_RUN") == "1"
 PREOPEN_KEYS = {"NSE_INDEX|Nifty 50": "Nifty", "BSE_INDEX|SENSEX": "Sensex"}
 PREOPEN = {}                                         # today's pre-open sentiment, set by main()
 H4_FETCH_MAX = int(os.getenv("H4_FETCH_MAX", "40"))   # 4h-candle downloads per run for alert stops
-FLOW_FETCH_MAX = int(os.getenv("FLOW_FETCH_MAX", "30"))  # 1-minute candle downloads per run for delta/CVD
-BREAKS = []                                          # this run's breakouts/breakdowns, for volume + delta
+FLOW_FETCH_MAX = int(os.getenv("FLOW_FETCH_MAX", "60"))  # 1-minute candle downloads per run for delta/CVD
+FLOWS = []                                           # one volume / delta line per alerted instrument
+BREAKS = []                                          # this run's breakouts/breakdowns, for the 🔥 shortlist
+PRIORITY = {"BREAKOUT": 0, "BREAKDOWN": 0, "REJECTION": 1, "TOUCH": 2, "NEAR": 3}   # who gets delta/CVD first
 HIST_DAYS = 80
 RANK = {"NEAR": 1, "TOUCH": 2, "REJECTION": 3, "BREAKOUT": 3, "BREAKDOWN": 3}
 NAMES = {"WH": "Week High", "WL": "Week Low", "MH": "Month High", "ML": "Month Low",
@@ -227,7 +229,7 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, 
     """h4(fetch) -> the latest 4h candle for this instrument (fetch=False: only if already known)."""
     lv, atr = info.get("lv", {}), info.get("atr", 0)
     if not lv or atr <= 0: return
-    out, merged = [], {}
+    out, merged, kinds = [], {}, []
     pt = stops.point(key or label, last)
     buf = "0.05%" if str(key or label).startswith(CRYPTO_PREFIXES) else "1"
     for nm in ("WH", "WL", "MH", "ML"):
@@ -250,15 +252,19 @@ def evaluate(label, cur, o, last, hi, lo, info, sent, lines, key=None, h4=None, 
                 except Exception as e: print("4h candle failed:", label, repr(e)[:100]); h = None
                 sp = {"h4": h, "pt": pt, "buf": buf}
             out.append(render(kind, nm, lvl, o, last, hi, lo, atr, lv, cur, sp, label, short))
-            if kind in ("BREAKOUT", "BREAKDOWN"):            # volume / delta line filled in by add_flow()
-                crypto = str(key or label).startswith(CRYPTO_PREFIXES)
-                b = {"id": len(BREAKS), "key": key or label, "label": label, "d": 1 if nm[1] == "H" else -1,
-                     "cur": cur, "last": last, "vol": vol, "crypto": crypto,
-                     "rvol": flow.rvol(key or label, vol, info.get("av"), now, crypto) if now else None}
-                BREAKS.append(b); out[-1] += f"\n   §FLOW{b['id']}§"
+            # direction the alert points: breaks and touches toward the level, rejections away from it
+            kinds.append((kind, (-1 if nm[1] == "H" else 1) if kind == "REJECTION" else (1 if nm[1] == "H" else -1)))
             try: paper_trade(key or label, label, kind, nm, lvl, last, hi, lo, atr, lv, sp)
             except Exception as e: print("paper trade not recorded:", repr(e))   # never stops alerts
-    if out: lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out))
+    if out:
+        crypto = str(key or label).startswith(CRYPTO_PREFIXES)
+        kind, d = min(kinds, key=lambda x: PRIORITY.get(x[0], 9))
+        f = {"id": len(FLOWS), "key": key or label, "label": label, "d": d, "pri": PRIORITY.get(kind, 9),
+             "cur": cur, "last": last, "vol": vol, "crypto": crypto,
+             "rvol": flow.rvol(key or label, vol, info.get("av"), now, crypto) if now else None}
+        FLOWS.append(f)                              # volume / delta line filled in by add_flow()
+        if kind in ("BREAKOUT", "BREAKDOWN"): BREAKS.append(f)
+        lines.append(f"{label} {cur}{fmt(last)}\n" + "\n".join(out) + f"\n   §FLOW{f['id']}§")
 
 OUTBOX_MAX_AGE = int(os.getenv("OUTBOX_MAX_AGE_MIN", "60")) * 60   # undelivered alerts older than this are dropped
 
@@ -520,12 +526,14 @@ def _crypto_h4_getter(label, sym, now_utc, cache):
     return get
 
 def add_flow(text, now, today):
-    """Fill each break's volume / delta line; delta and CVD for the FLOW_FETCH_MAX highest-RVOL Upstox
-    breaks (one 1-minute candle call each). Returns (text, shortlist lines)."""
+    """Fill each alerted instrument's volume line (from the quote, free) and, for up to FLOW_FETCH_MAX
+    Upstox instruments, delta and CVD (one 1-minute candle call each): breakouts / breakdowns first,
+    then rejections, touches and near alerts, highest volume pace first in each.
+    Returns (text, 🔥 shortlist lines from the breaks)."""
     left = FLOW_FETCH_MAX
-    for b in sorted(BREAKS, key=lambda b: -(b["rvol"] or 0)):
+    for b in sorted(FLOWS, key=lambda b: (b["pri"], -(b["rvol"] or 0))):
         f = {"vol": b["vol"], "rvol": b["rvol"]}
-        if not b["crypto"] and left > 0 and b["vol"]:
+        if not b["crypto"] and left > 0 and b["vol"] and time_left() > 30:
             left -= 1
             try: f["delta"], f["cvd"] = flow.delta_cvd(flow.upstox_candles(b["key"], uget, UP, today), now)
             except Exception as e: print("1m candles failed:", b["label"], repr(e)[:80])
