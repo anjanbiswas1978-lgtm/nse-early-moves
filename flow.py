@@ -36,7 +36,10 @@ def rvol(key, vol, avg, now=None, crypto=False):
 
 
 def delta_cvd(candles, now, recent=RECENT_MIN):
-    """candles [(datetime, o, h, l, c, v)] of today -> (delta of the last `recent` minutes, CVD)."""
+    """candles [(datetime, o, h, l, c, v)] of today -> (delta of the last `recent` minutes, CVD);
+    (None, None) with no candle yet (the first seconds after the open), so no "+0" is shown."""
+    if not candles:
+        return None, None
     cvd = recent_d = 0.0
     cut = now - dt.timedelta(minutes=recent)
     for t, _o, h, lo, c, v in candles:
