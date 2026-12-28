@@ -74,6 +74,12 @@ def cooldown(seconds):
     _locked(lambda data, now: data.__setitem__("cool", max(data["cool"], now + seconds)))
 
 
+def used():
+    """Share (0-1) of the 30-minute budget already spent by every process on this runner."""
+    lim = _windows()[2][1]
+    return _locked(lambda data, now: len(data["t"]) / lim if lim else 0.0)
+
+
 def waited():
     """Seconds this process has spent waiting for the limiter (for logs)."""
     return round(_waited)
