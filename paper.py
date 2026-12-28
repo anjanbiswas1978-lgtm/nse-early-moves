@@ -35,6 +35,8 @@ Set PAPER=0 to switch the paper trader off."""
 import csv, fcntl, json, os, time, datetime as dt
 from zoneinfo import ZoneInfo
 
+import upstox_rl
+
 IST, UTC = ZoneInfo("Asia/Kolkata"), dt.timezone.utc
 SIGNALS, BOOK, LOG = "paper_signals.jsonl", "paper.json", "paper_trades.csv"
 ENABLED = os.getenv("PAPER", "1") == "1"
@@ -44,6 +46,10 @@ NOTIFY = os.getenv("PAPER_NOTIFY", "1") == "1"
 SUMMARY_AT = (23, 40)
 CLOSE = {"EQ": (15, 20), "MCX": (23, 25), "CRYPTO": (5, 25)}
 LATE_MIN = 10                     # no new trades in the last 10 minutes before the session close
+# Risk reviews feed the paper books only, so they stop fetching market data once this share of the
+# 30-minute Upstox budget is used, leaving the rest for the alerts' quotes, 4h candles and delta/CVD.
+# On 28 Dec ~1,000 reviews from 09:30 used up the budget and the 09:30-09:40 scans overran.
+RISK_BUDGET_MAX = float(os.getenv("RISK_BUDGET_MAX", "0.6"))
 CYCLE_DEADLINE = float(os.getenv("CYCLE_DEADLINE") or 0)
 FIELDS = ["book", "id", "source", "name", "key", "side", "kind", "signal_ist", "fill_ist", "exit_ist",
           "entry", "sl", "t1", "t2", "exit_price", "result", "r", "pct", "qty", "pnl_inr"]
@@ -243,6 +249,8 @@ def risk_admit(book, signals, events, now):
         def gather(*a):                              # one fetch per signal, shared by the books
             if "md" not in cache and CYCLE_DEADLINE and CYCLE_DEADLINE - time.time() < 8:
                 raise TimeoutError("no time left in this cycle")
+            if "md" not in cache and upstox_rl.used() > RISK_BUDGET_MAX:
+                raise TimeoutError("Upstox calls kept for the alerts")   # reviews are paper-only
             if "md" not in cache:
                 try:
                     cache["md"] = risk.market_data(*a)
