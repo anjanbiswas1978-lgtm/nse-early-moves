@@ -39077,3 +39077,15 @@
 {"time_ist": "2026-12-29 22:51", "key": "MCX_FO|580378", "source": "prev", "signal": "BREAK Prev Week Low", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-29 22:51", "key": "DELTA:HYPEUSD", "source": "cur", "signal": "REJECTION", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
 {"time_ist": "2026-12-29 22:51", "key": "DELTA:HYPEUSD", "source": "cur", "signal": "REJECTION", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 22:56", "key": "CDCX:B-DASH_USDT", "source": "cur", "signal": "BREAKOUT", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 22:56", "key": "CDCX:B-DASH_USDT", "source": "cur", "signal": "BREAKOUT", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:16", "key": "MCX_FO|574843", "source": "cur", "signal": "BREAKDOWN", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R2 too close to the session end"]}}
+{"time_ist": "2026-12-29 23:16", "key": "MCX_FO|574843", "source": "cur", "signal": "BREAKDOWN", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:16", "key": "DELTA:HYPEUSD", "source": "cur", "signal": "BREAKDOWN", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:16", "key": "DELTA:HYPEUSD", "source": "cur", "signal": "BREAKDOWN", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:16", "key": "CDCX:B-BB_USDT", "source": "cur", "signal": "REJECTION", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:16", "key": "CDCX:B-BB_USDT", "source": "cur", "signal": "REJECTION", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:21", "key": "CDCX:B-HYPE_USDT", "source": "cur", "signal": "BREAKDOWN", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:21", "key": "CDCX:B-HYPE_USDT", "source": "cur", "signal": "BREAKDOWN", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:21", "key": "CDCX:B-SAFE_USDT", "source": "cur", "signal": "REJECTION", "profile": "intraday", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
+{"time_ist": "2026-12-29 23:21", "key": "CDCX:B-SAFE_USDT", "source": "cur", "signal": "REJECTION", "profile": "swing", "review": {"decision": "REJECT", "failed_rules": ["R1 trades_taken_today 3 >= 3"]}}
